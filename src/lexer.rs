@@ -356,6 +356,8 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                         "dfrac" | "tfrac" | "cfrac" => push_tok!(Token::Cmd("frac".into())),
                         "dbinom" | "tbinom" => push_tok!(Token::Cmd("binom".into())),
                         "imath" => push_tok!(Token::Cmd("i".into())),
+                        "top" => push_tok!(Token::Cmd("top".into())),
+                        "partial" => push_tok!(Token::Cmd("partial".into())),
                         "dots" | "ldots" | "cdots" | "dotsm" => {
                             // Ignored ellipsis in expressions
                             continue;

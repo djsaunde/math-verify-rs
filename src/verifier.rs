@@ -178,9 +178,17 @@ pub fn expr_eq(gold_in: &Expr, pred_in: &Expr, cfg: &VerifyConfig, depth: usize)
         return compare_symbols(&gold, &pred);
     }
 
-    // 9. Matrices
+    // 9. Matrices & Piecewise
     if matches!(gold, Expr::Matrix { .. }) || matches!(pred, Expr::Matrix { .. }) {
         return compare_matrices(&gold, &pred, cfg, d);
+    }
+    if matches!(gold, Expr::Piecewise(_)) || matches!(pred, Expr::Piecewise(_)) {
+        return compare_piecewise(&gold, &pred, cfg, d);
+    }
+
+    // 9b. Indefinite integral equivalence: `\int f(x) dx == F(x) (+ C)` iff `d/dx F(x) == f(x)`!
+    if let Some(ok) = compare_indefinite_integral(&gold, &pred, cfg, d) {
+        return ok;
     }
 
     // 10. Percentage / numeric / exact / multi-point probing equivalence
@@ -242,6 +250,102 @@ fn compare_symbols(gold: &Expr, pred: &Expr) -> bool {
     }
 
     false
+}
+
+fn compare_piecewise(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> bool {
+    let (Expr::Piecewise(gb), Expr::Piecewise(pb)) = (gold, pred) else {
+        return false;
+    };
+    if gb.len() != pb.len() {
+        return false;
+    }
+    let mut used = vec![false; pb.len()];
+    for (gv, gc) in gb {
+        let mut matched = false;
+        for (j, (pv, pc)) in pb.iter().enumerate() {
+            if used[j] {
+                continue;
+            }
+            let cond_ok = match (gc, pc) {
+                (None, None) => true,
+                (Some(a), Some(b)) => expr_eq(a, b, cfg, d),
+                _ => false,
+            };
+            if cond_ok && expr_eq(gv, pv, cfg, d) {
+                used[j] = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check equivalence when one side is an indefinite integral `\int f(x) dx` and the other is an
+/// antiderivative `F(x)` (optionally `+ C`): verifies `d/dx F(x) == f(x)` via exact dual-number probing!
+fn compare_indefinite_integral(
+    gold: &Expr,
+    pred: &Expr,
+    cfg: &VerifyConfig,
+    d: usize,
+) -> Option<bool> {
+    let check_pair = |integ: &Expr, antideriv: &Expr| -> Option<bool> {
+        let Expr::Integral {
+            var,
+            lower: None,
+            upper: None,
+            body,
+        } = integ
+        else {
+            return None;
+        };
+        let vname = var.clone().or_else(|| {
+            let f = body.free_symbols();
+            if f.len() == 1 {
+                f.into_iter().next()
+            } else {
+                None
+            }
+        })?;
+        // Differentiate the candidate antiderivative with respect to `vname`!
+        // Any additive integration constant `+ C` automatically vanishes under `d/d(vname)`!
+        let deriv = Expr::Derivative {
+            var: vname,
+            order: 1,
+            body: Box::new(antideriv.clone()),
+        };
+        Some(expr_eq(body, &deriv, cfg, d))
+    };
+
+    if let (
+        Expr::Integral {
+            var: v1,
+            lower: None,
+            upper: None,
+            body: b1,
+        },
+        Expr::Integral {
+            var: v2,
+            lower: None,
+            upper: None,
+            body: b2,
+        },
+    ) = (gold, pred)
+    {
+        if v1 == v2 {
+            return Some(expr_eq(b1, b2, cfg, d));
+        }
+    }
+    if let Some(res) = check_pair(gold, pred) {
+        return Some(res);
+    }
+    if let Some(res) = check_pair(pred, gold) {
+        return Some(res);
+    }
+    None
 }
 
 fn compare_matrices(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> bool {
@@ -643,18 +747,25 @@ fn compare_numeric_or_algebraic(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, _d
     vars.extend(pred.free_symbols());
 
     if vars.is_empty() {
+        let eff_prec = if contains_limit(gold) || contains_limit(pred) {
+            cfg.numeric_precision.min(6)
+        } else if contains_calculus(gold) || contains_calculus(pred) {
+            cfg.numeric_precision.min(8)
+        } else {
+            cfg.numeric_precision
+        };
         if let (Some(ga), Some(pb)) = (eval_real_const(gold), eval_real_const(pred)) {
             if ga.is_infinite() || pb.is_infinite() {
                 return ga == pb;
             }
-            return approx_real_eq(ga, pb, cfg.numeric_precision);
+            return approx_real_eq(ga, pb, eff_prec);
         }
         let empty = HashMap::new();
         if let (Some(ga), Some(pb)) = (
             eval_complex(gold, &empty, 0, cfg.budget.max_depth),
             eval_complex(pred, &empty, 0, cfg.budget.max_depth),
         ) {
-            return approx_complex_eq(ga, pb, cfg.numeric_precision);
+            return approx_complex_eq(ga, pb, eff_prec);
         }
         return false;
     }
@@ -774,6 +885,28 @@ fn probe_symbolic_equivalence(
         }
     }
     valid_complex >= 3
+}
+
+fn contains_limit(expr: &Expr) -> bool {
+    match expr {
+        Expr::Limit { .. } => true,
+        Expr::Neg(a) | Expr::Percent(a) => contains_limit(a),
+        Expr::Add(v) | Expr::Mul(v) => v.iter().any(contains_limit),
+        Expr::Div(a, b) | Expr::Pow(a, b) => contains_limit(a) || contains_limit(b),
+        Expr::Func { args, .. } => args.iter().any(contains_limit),
+        _ => false,
+    }
+}
+
+fn contains_calculus(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integral { .. } | Expr::Derivative { .. } | Expr::Limit { .. } => true,
+        Expr::Neg(a) | Expr::Percent(a) => contains_calculus(a),
+        Expr::Add(v) | Expr::Mul(v) => v.iter().any(contains_calculus),
+        Expr::Div(a, b) | Expr::Pow(a, b) => contains_calculus(a) || contains_calculus(b),
+        Expr::Func { args, .. } => args.iter().any(contains_calculus),
+        _ => false,
+    }
 }
 
 fn contains_sum_or_prod(expr: &Expr) -> bool {

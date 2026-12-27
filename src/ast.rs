@@ -69,6 +69,13 @@ pub enum FuncKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LimitDir {
+    Both,
+    Plus,
+    Minus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RelOp {
     Eq,
     Ne,
@@ -153,8 +160,13 @@ pub enum Expr {
     Limit {
         var: String,
         point: Box<Expr>,
+        dir: LimitDir,
         body: Box<Expr>,
     },
+    /// Piecewise function `\begin{cases} val_1 & cond_1 \\ val_2 & cond_2 \end{cases}`.
+    Piecewise(Vec<(Expr, Option<Expr>)>),
+    /// Matrix transpose `A^T`.
+    Transpose(Box<Expr>),
     /// 2D matrix stored row-major.
     Matrix {
         rows: usize,
@@ -392,12 +404,21 @@ impl Expr {
                     out.insert(var.clone());
                 }
             }
-            Expr::Limit { var, point, body } => {
+            Expr::Limit { var, point, body, .. } => {
                 point.collect_free_symbols(out, bound);
                 let mut inner = bound.clone();
                 inner.insert(var.clone());
                 body.collect_free_symbols(out, &inner);
             }
+            Expr::Piecewise(branches) => {
+                for (val, cond) in branches {
+                    val.collect_free_symbols(out, bound);
+                    if let Some(c) = cond {
+                        c.collect_free_symbols(out, bound);
+                    }
+                }
+            }
+            Expr::Transpose(m) => m.collect_free_symbols(out, bound),
             Expr::Int(_)
             | Expr::Rational(_)
             | Expr::Float(_, _)
@@ -498,6 +519,55 @@ impl Expr {
                     body: Box::new(body.substitute_symbols(&inner)),
                 }
             }
+            Expr::Integral {
+                var,
+                lower,
+                upper,
+                body,
+            } => {
+                let mut inner = map.clone();
+                if let Some(v) = var {
+                    inner.remove(v);
+                }
+                Expr::Integral {
+                    var: var.clone(),
+                    lower: lower.as_ref().map(|l| Box::new(l.substitute_symbols(map))),
+                    upper: upper.as_ref().map(|u| Box::new(u.substitute_symbols(map))),
+                    body: Box::new(body.substitute_symbols(&inner)),
+                }
+            }
+            Expr::Derivative { var, order, body } => Expr::Derivative {
+                var: map.get(var).cloned().unwrap_or_else(|| var.clone()),
+                order: *order,
+                body: Box::new(body.substitute_symbols(map)),
+            },
+            Expr::Limit {
+                var,
+                point,
+                dir,
+                body,
+            } => {
+                let mut inner = map.clone();
+                inner.remove(var);
+                Expr::Limit {
+                    var: var.clone(),
+                    point: Box::new(point.substitute_symbols(map)),
+                    dir: *dir,
+                    body: Box::new(body.substitute_symbols(&inner)),
+                }
+            }
+            Expr::Piecewise(branches) => Expr::Piecewise(
+                branches
+                    .iter()
+                    .map(|(v, c)| {
+                        (
+                            v.substitute_symbols(map),
+                            c.as_ref().map(|x| x.substitute_symbols(map)),
+                        )
+                    })
+                    .collect(),
+            ),
+            Expr::Transpose(m) => Expr::Transpose(Box::new(m.substitute_symbols(map))),
             other => other.clone(),
         }
     }
@@ -636,9 +706,26 @@ impl fmt::Display for Expr {
             Expr::Derivative { var, order, body } => {
                 write!(f, "Derivative({}, ({}, {}))", body, var, order)
             }
-            Expr::Limit { var, point, body } => {
-                write!(f, "Limit({}, {}, {})", body, var, point)
+            Expr::Limit {
+                var,
+                point,
+                dir,
+                body,
+            } => write!(f, "Limit({}, {}, {}, {:?})", body, var, point, dir),
+            Expr::Piecewise(branches) => {
+                write!(f, "Piecewise([")?;
+                for (i, (v, c)) in branches.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    match c {
+                        Some(cond) => write!(f, "({}, {})", v, cond)?,
+                        None => write!(f, "({}, otherwise)", v)?,
+                    }
+                }
+                write!(f, "])")
             }
+            Expr::Transpose(m) => write!(f, "Transpose({})", m),
             Expr::Matrix { rows, cols, data } => {
                 write!(f, "Matrix({}x{}, [", rows, cols)?;
                 for (i, a) in data.iter().enumerate() {

@@ -3,7 +3,7 @@
 //! Directly replaces `latex2sympy2_extended`'s pure-Python ANTLR4 runtime (which accounted for
 //! ~75% of wall-clock runtime in upstream `huggingface/Math-Verify`).
 
-use crate::ast::{Expr, FuncKind, MathConst, RelOp};
+use crate::ast::{Expr, FuncKind, LimitDir, MathConst, RelOp};
 use crate::config::BudgetConfig;
 use crate::lexer::{tokenize, ParseError, Token};
 use num_bigint::BigInt;
@@ -444,7 +444,13 @@ impl<'a> Parser<'a> {
                 self.parse_unary()?
             };
             self.bump_node()?;
-            base = Expr::Pow(Box::new(base), Box::new(exp));
+            // Recognize matrix transpose `A^T` / `A^\top` when base is a matrix
+            let is_transpose_exp = matches!(&exp, Expr::Symbol(s) if s == "T" || s == "top");
+            if is_transpose_exp && matches!(base, Expr::Matrix { .. } | Expr::Transpose(_)) {
+                base = Expr::Transpose(Box::new(base));
+            } else {
+                base = Expr::Pow(Box::new(base), Box::new(exp));
+            }
         }
 
         // Trailing postfix after power like `x^2!` or `(1/2)%`
@@ -497,7 +503,8 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    /// Parse a single subscript/superscript argument (either `{expr}` or a single atomic token/unary).
+    /// Parse a single subscript/superscript argument without greedily consuming a following `^`
+    /// (so `\int_0^1` and `\int_0^{\infty}` parse lower=`0`, upper=`1`/`oo` cleanly).
     fn parse_script_arg(&mut self) -> Result<Expr, ParseError> {
         if matches!(self.peek(), Some(Token::LBrace)) {
             self.next();
@@ -506,8 +513,19 @@ impl<'a> Parser<'a> {
                 self.next();
             }
             Ok(expr)
+        } else if matches!(self.peek(), Some(Token::Minus)) {
+            self.next();
+            let inner = self.parse_primary()?;
+            if matches!(inner, Expr::Const(MathConst::Infinity)) {
+                Ok(Expr::Const(MathConst::NegInfinity))
+            } else {
+                Ok(Expr::Neg(Box::new(inner)))
+            }
+        } else if matches!(self.peek(), Some(Token::Plus)) {
+            self.next();
+            self.parse_primary()
         } else {
-            self.parse_unary()
+            self.parse_primary()
         }
     }
 
@@ -713,6 +731,23 @@ impl<'a> Parser<'a> {
             "frac" => {
                 let num = self.parse_braced_expr()?;
                 let den = self.parse_braced_expr()?;
+                // Recognize derivative operator `\frac{d}{dx} f(x)`, `\frac{d^2}{dx^2} f(x)`,
+                // `\frac{\partial}{\partial x} f(x)`, or `\frac{d f(x)}{dx}`!
+                if let Some((var, order, inline_body)) = match_derivative_frac(&num, &den) {
+                    let body = if let Some(b) = inline_body {
+                        b
+                    } else if self.peek().is_some_and(can_start_implicit_mul) {
+                        self.parse_mul()?
+                    } else {
+                        return Err(ParseError::UnexpectedEof);
+                    };
+                    self.bump_node()?;
+                    return Ok(Expr::Derivative {
+                        var,
+                        order,
+                        body: Box::new(body),
+                    });
+                }
                 self.bump_node()?;
                 Ok(Expr::Div(Box::new(num), Box::new(den)))
             }
@@ -830,10 +865,11 @@ impl<'a> Parser<'a> {
                         _ => break,
                     }
                 }
-                let body = self.parse_mul()?;
+                let raw_body = self.parse_mul()?;
+                let (body, var) = split_integral_differential(raw_body);
                 self.bump_node()?;
                 Ok(Expr::Integral {
-                    var: None,
+                    var,
                     lower,
                     upper,
                     body: Box::new(body),
@@ -842,6 +878,7 @@ impl<'a> Parser<'a> {
             "lim" => {
                 let mut var = "x".to_string();
                 let mut point = Expr::zero();
+                let mut dir = LimitDir::Both;
                 if matches!(self.peek(), Some(Token::Underscore)) {
                     self.next();
                     if matches!(self.peek(), Some(Token::LBrace)) {
@@ -852,7 +889,43 @@ impl<'a> Parser<'a> {
                         }
                         if matches!(self.peek(), Some(Token::To)) {
                             self.next();
-                            point = self.parse_add()?;
+                            // Parse limit point without letting `0^+` / `0^-` get eaten as an exponent!
+                            point = if matches!(self.peek(), Some(Token::Minus)) {
+                                self.next();
+                                let inner = self.parse_primary()?;
+                                if matches!(inner, Expr::Const(MathConst::Infinity)) {
+                                    Expr::Const(MathConst::NegInfinity)
+                                } else {
+                                    Expr::Neg(Box::new(inner))
+                                }
+                            } else if matches!(self.peek(), Some(Token::Plus)) {
+                                self.next();
+                                self.parse_primary()?
+                            } else {
+                                self.parse_primary()?
+                            };
+                            // Optional directional superscript `0^+` / `0^-` / `0^{+}` / `0^{-}`
+                            if matches!(self.peek(), Some(Token::Caret)) {
+                                self.next();
+                                let in_brace = matches!(self.peek(), Some(Token::LBrace));
+                                if in_brace {
+                                    self.next();
+                                }
+                                match self.peek() {
+                                    Some(Token::Plus) => {
+                                        self.next();
+                                        dir = LimitDir::Plus;
+                                    }
+                                    Some(Token::Minus) => {
+                                        self.next();
+                                        dir = LimitDir::Minus;
+                                    }
+                                    _ => {}
+                                }
+                                if in_brace && matches!(self.peek(), Some(Token::RBrace)) {
+                                    self.next();
+                                }
+                            }
                         }
                         if matches!(self.peek(), Some(Token::RBrace)) {
                             self.next();
@@ -864,6 +937,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Limit {
                     var,
                     point: Box::new(point),
+                    dir,
                     body: Box::new(body),
                 })
             }
@@ -1198,6 +1272,57 @@ impl<'a> Parser<'a> {
             env,
             "pmatrix" | "bmatrix" | "Bmatrix" | "vmatrix" | "Vmatrix" | "matrix" | "array" | "smallmatrix"
         );
+        if env == "cases" {
+            let mut branches: Vec<(Expr, Option<Expr>)> = Vec::new();
+            while let Some(tok) = self.peek() {
+                if matches!(tok, Token::EndEnv(_)) {
+                    self.next();
+                    break;
+                }
+                if matches!(tok, Token::RowSep) {
+                    self.next();
+                    continue;
+                }
+                let val = self.parse_relation()?;
+                let cond = if matches!(self.peek(), Some(Token::ColSep)) {
+                    self.next();
+                    // Skip leading `\text{if}` / `if` / `\text{for}` noise before condition
+                    while let Some(Token::Text(t)) = self.peek() {
+                        let tl = t.trim().to_ascii_lowercase();
+                        if matches!(tl.as_str(), "if" | "for" | "when" | "where") {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if matches!(self.peek(), Some(Token::EndEnv(_) | Token::RowSep)) {
+                        None
+                    } else if matches!(self.peek(), Some(Token::Text(t)) if t.trim().eq_ignore_ascii_case("otherwise") || t.trim().eq_ignore_ascii_case("else"))
+                    {
+                        self.next();
+                        None
+                    } else {
+                        self.parse_relation().ok()
+                    }
+                } else {
+                    None
+                };
+                // Skip any leftover tokens up to next RowSep or EndEnv
+                while let Some(t) = self.peek() {
+                    if matches!(t, Token::RowSep | Token::EndEnv(_)) {
+                        break;
+                    }
+                    self.next();
+                }
+                branches.push((val, cond));
+            }
+            if branches.is_empty() {
+                return Err(ParseError::InvalidSyntax("empty cases".into()));
+            }
+            self.bump_node()?;
+            return Ok(Expr::Piecewise(branches));
+        }
+
         if !is_matrix {
             // For `cases`, `align*`, etc., parse contents up to `\end{...}`
             let mut items = Vec::new();
@@ -1384,9 +1509,111 @@ fn is_known_latex_symbol_cmd(cmd: &str) -> bool {
             | "ell"
             | "hbar"
             | "aleph"
+            | "top"
+            | "partial"
             | "angle"
             | "triangle"
     )
+}
+
+/// Detect derivative fraction patterns:
+/// - `\frac{d}{dx}` -> `(x, 1, None)`
+/// - `\frac{d^2}{dx^2}` -> `(x, 2, None)`
+/// - `\frac{\partial}{\partial x}` -> `(x, 1, None)`
+/// - `\frac{d f(x)}{dx}` -> `(x, 1, Some(f(x)))`
+fn match_derivative_frac(num: &Expr, den: &Expr) -> Option<(String, u32, Option<Expr>)> {
+    let is_d = |e: &Expr| matches!(e, Expr::Symbol(s) if s == "d" || s == "partial");
+
+    // Extract `(var, order)` from denominator `dx` or `dx^n` or `d * x` or `\partial x`
+    let (var, den_order) = match den {
+        Expr::Mul(factors) if factors.len() == 2 && is_d(&factors[0]) => match &factors[1] {
+            Expr::Symbol(v) => (v.clone(), 1u32),
+            Expr::Pow(base, exp) => {
+                let Expr::Symbol(v) = &**base else {
+                    return None;
+                };
+                let Expr::Int(n) = &**exp else {
+                    return None;
+                };
+                let ord = u32::try_from(n).ok()?;
+                if ord == 0 || ord > 4 {
+                    return None;
+                }
+                (v.clone(), ord)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    // Match numerator `d`, `d^n`, or `d * expr`
+    if den_order == 1 && is_d(num) {
+        return Some((var, 1, None));
+    }
+    if let Expr::Pow(base, exp) = num {
+        if is_d(base) {
+            if let Expr::Int(n) = &**exp {
+                if u32::try_from(n).ok() == Some(den_order) {
+                    return Some((var, den_order, None));
+                }
+            }
+        }
+    }
+    if den_order == 1 {
+        if let Expr::Mul(factors) = num {
+            if factors.len() >= 2 && is_d(&factors[0]) {
+                let rest = if factors.len() == 2 {
+                    factors[1].clone()
+                } else {
+                    Expr::Mul(factors[1..].to_vec())
+                };
+                return Some((var, 1, Some(rest)));
+            }
+        }
+    }
+    None
+}
+
+/// Extract trailing differential `dx` (or `dt`, `du`) from an integral body like `x^2 * d * x` -> `(x^2, Some("x"))`,
+/// or `\frac{dx}{x}` -> `(\frac{1}{x}, Some("x"))`.
+fn split_integral_differential(body: Expr) -> (Expr, Option<String>) {
+    match body {
+        Expr::Mul(mut factors) if factors.len() >= 2 => {
+            let n = factors.len();
+            if matches!(&factors[n - 2], Expr::Symbol(s) if s == "d") {
+                if let Expr::Symbol(var) = &factors[n - 1] {
+                    let v = var.clone();
+                    factors.truncate(n - 2);
+                    let integrand = match factors.len() {
+                        0 => Expr::one(),
+                        1 => factors.pop().unwrap(),
+                        _ => Expr::Mul(factors),
+                    };
+                    return (integrand, Some(v));
+                }
+            }
+            (Expr::Mul(factors), None)
+        }
+        Expr::Div(num, den) => {
+            // Handle `\int \frac{dx}{x}` or `\int \frac{x dx}{x^2+1}`
+            let (new_num, var) = split_integral_differential(*num);
+            if var.is_some() {
+                (Expr::Div(Box::new(new_num), den), var)
+            } else {
+                (Expr::Div(Box::new(new_num), den), None)
+            }
+        }
+        other => {
+            // Infer variable if there is a unique free symbol
+            let free = other.free_symbols();
+            let inferred = if free.len() == 1 {
+                free.into_iter().next()
+            } else {
+                None
+            };
+            (other, inferred)
+        }
+    }
 }
 
 fn cmd_to_func_kind(cmd: &str) -> Option<FuncKind> {

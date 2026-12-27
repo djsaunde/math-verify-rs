@@ -1,6 +1,6 @@
 //! Exact rational evaluation, high-speed real/complex numerical probing, and decimal rounding.
 
-use crate::ast::{Expr, FuncKind, MathConst};
+use crate::ast::{Expr, FuncKind, LimitDir, MathConst};
 use crate::config::BudgetConfig;
 use num_bigint::BigInt;
 use num_complex::Complex64;
@@ -180,8 +180,8 @@ pub fn eval_real(
         Expr::Pow(a, b) => {
             let va = eval_real(a, env, d, max_depth)?;
             let vb = eval_real(b, env, d, max_depth)?;
-            // Guard against absurd exponents that overflow to Inf
-            if va.abs() > 1.0 && vb > 1000.0 {
+            // Guard against overflow to Inf without blocking `(1 + 1/n)^n` at large n
+            if va.abs() > 0.0 && vb * va.abs().ln() > 700.0 {
                 return None;
             }
             let r = if va < 0.0 && vb.fract() == 0.0 {
@@ -230,6 +230,24 @@ pub fn eval_real(
             }
             Some(total)
         }
+        Expr::Derivative { var, order, body } => {
+            eval_derivative_real(body, var, *order, env, d, max_depth)
+        }
+        Expr::Integral {
+            var,
+            lower: Some(lo),
+            upper: Some(hi),
+            body,
+        } => {
+            let vname = var.as_deref().unwrap_or("x");
+            eval_definite_integral_real(body, vname, lo, hi, env, d, max_depth)
+        }
+        Expr::Limit {
+            var,
+            point,
+            dir,
+            body,
+        } => eval_limit_real(body, var, point, *dir, env, d, max_depth),
         _ => None,
     }
 }
@@ -614,6 +632,553 @@ pub fn decimal_str_to_rational(s: &str) -> Option<BigRational> {
         let r = BigRational::from_integer(if neg { -numer } else { numer });
         Some(r)
     }
+}
+
+/// Exact first-order forward-mode dual number `(value, derivative)`.
+#[derive(Debug, Clone, Copy)]
+struct Dual {
+    v: f64,
+    d: f64,
+}
+
+impl Dual {
+    fn constant(v: f64) -> Self {
+        Self { v, d: 0.0 }
+    }
+    fn var(v: f64) -> Self {
+        Self { v, d: 1.0 }
+    }
+    fn is_finite(self) -> bool {
+        self.v.is_finite() && self.d.is_finite()
+    }
+}
+
+fn eval_dual(
+    expr: &Expr,
+    diff_var: &str,
+    env: &HashMap<String, f64>,
+    depth: usize,
+    max_depth: usize,
+) -> Option<Dual> {
+    if depth > max_depth {
+        return None;
+    }
+    let d = depth + 1;
+    let res = match expr {
+        Expr::Int(n) => Dual::constant(n.to_f64()?),
+        Expr::Rational(_) => Dual::constant(eval_real_const(expr)?),
+        Expr::Float(f, _) => Dual::constant(*f),
+        Expr::Percent(inner) => {
+            let a = eval_dual(inner, diff_var, env, d, max_depth)?;
+            Dual {
+                v: a.v / 100.0,
+                d: a.d / 100.0,
+            }
+        }
+        Expr::Const(c) => match c {
+            MathConst::Pi => Dual::constant(PI),
+            MathConst::E => Dual::constant(E),
+            MathConst::EulerGamma => Dual::constant(EULER_GAMMA),
+            _ => return None,
+        },
+        Expr::Symbol(s) => {
+            let val = *env.get(s)?;
+            if s == diff_var {
+                Dual::var(val)
+            } else {
+                Dual::constant(val)
+            }
+        }
+        Expr::Neg(a) => {
+            let a = eval_dual(a, diff_var, env, d, max_depth)?;
+            Dual { v: -a.v, d: -a.d }
+        }
+        Expr::Add(terms) => {
+            let mut acc = Dual::constant(0.0);
+            for t in terms {
+                let a = eval_dual(t, diff_var, env, d, max_depth)?;
+                acc.v += a.v;
+                acc.d += a.d;
+            }
+            acc
+        }
+        Expr::Mul(factors) => {
+            let mut acc = Dual::constant(1.0);
+            for f in factors {
+                let a = eval_dual(f, diff_var, env, d, max_depth)?;
+                let nv = acc.v * a.v;
+                let nd = acc.d * a.v + acc.v * a.d;
+                acc = Dual { v: nv, d: nd };
+            }
+            acc
+        }
+        Expr::Div(a, b) => {
+            let u = eval_dual(a, diff_var, env, d, max_depth)?;
+            let v = eval_dual(b, diff_var, env, d, max_depth)?;
+            if v.v == 0.0 {
+                return None;
+            }
+            Dual {
+                v: u.v / v.v,
+                d: (u.d * v.v - u.v * v.d) / (v.v * v.v),
+            }
+        }
+        Expr::Pow(a, b) => {
+            let u = eval_dual(a, diff_var, env, d, max_depth)?;
+            let v = eval_dual(b, diff_var, env, d, max_depth)?;
+            if v.d == 0.0 {
+                let val = if u.v < 0.0 && v.v.fract() == 0.0 {
+                    u.v.powi(v.v as i32)
+                } else {
+                    u.v.powf(v.v)
+                };
+                let deriv = if v.v == 0.0 {
+                    0.0
+                } else {
+                    v.v * u.v.powf(v.v - 1.0) * u.d
+                };
+                Dual { v: val, d: deriv }
+            } else if u.v > 0.0 {
+                let val = u.v.powf(v.v);
+                let deriv = val * (v.d * u.v.ln() + v.v * u.d / u.v);
+                Dual { v: val, d: deriv }
+            } else {
+                return None;
+            }
+        }
+        Expr::Func { kind, args } if args.len() == 1 => {
+            let u = eval_dual(&args[0], diff_var, env, d, max_depth)?;
+            match kind {
+                FuncKind::Sin => Dual {
+                    v: u.v.sin(),
+                    d: u.v.cos() * u.d,
+                },
+                FuncKind::Cos => Dual {
+                    v: u.v.cos(),
+                    d: -u.v.sin() * u.d,
+                },
+                FuncKind::Tan => {
+                    let c = u.v.cos();
+                    Dual {
+                        v: u.v.tan(),
+                        d: u.d / (c * c),
+                    }
+                }
+                FuncKind::Cot => {
+                    let s = u.v.sin();
+                    Dual {
+                        v: 1.0 / u.v.tan(),
+                        d: -u.d / (s * s),
+                    }
+                }
+                FuncKind::Sec => {
+                    let c = u.v.cos();
+                    let sec = 1.0 / c;
+                    Dual {
+                        v: sec,
+                        d: sec * u.v.tan() * u.d,
+                    }
+                }
+                FuncKind::Csc => {
+                    let s = u.v.sin();
+                    let csc = 1.0 / s;
+                    Dual {
+                        v: csc,
+                        d: -csc * (1.0 / u.v.tan()) * u.d,
+                    }
+                }
+                FuncKind::Asin => Dual {
+                    v: u.v.asin(),
+                    d: u.d / (1.0 - u.v * u.v).sqrt(),
+                },
+                FuncKind::Acos => Dual {
+                    v: u.v.acos(),
+                    d: -u.d / (1.0 - u.v * u.v).sqrt(),
+                },
+                FuncKind::Atan => Dual {
+                    v: u.v.atan(),
+                    d: u.d / (1.0 + u.v * u.v),
+                },
+                FuncKind::Sinh => Dual {
+                    v: u.v.sinh(),
+                    d: u.v.cosh() * u.d,
+                },
+                FuncKind::Cosh => Dual {
+                    v: u.v.cosh(),
+                    d: u.v.sinh() * u.d,
+                },
+                FuncKind::Tanh => {
+                    let ch = u.v.cosh();
+                    Dual {
+                        v: u.v.tanh(),
+                        d: u.d / (ch * ch),
+                    }
+                }
+                FuncKind::Exp => {
+                    let ev = u.v.exp();
+                    Dual {
+                        v: ev,
+                        d: ev * u.d,
+                    }
+                }
+                FuncKind::Ln | FuncKind::Log => {
+                    if u.v <= 0.0 {
+                        return None;
+                    }
+                    Dual {
+                        v: u.v.ln(),
+                        d: u.d / u.v,
+                    }
+                }
+                FuncKind::Log10 => {
+                    if u.v <= 0.0 {
+                        return None;
+                    }
+                    Dual {
+                        v: u.v.log10(),
+                        d: u.d / (u.v * 10.0_f64.ln()),
+                    }
+                }
+                FuncKind::Sqrt => {
+                    if u.v <= 0.0 {
+                        return None;
+                    }
+                    let sv = u.v.sqrt();
+                    Dual {
+                        v: sv,
+                        d: u.d / (2.0 * sv),
+                    }
+                }
+                FuncKind::Cbrt => {
+                    let cv = u.v.cbrt();
+                    Dual {
+                        v: cv,
+                        d: u.d / (3.0 * cv * cv),
+                    }
+                }
+                FuncKind::Abs => Dual {
+                    v: u.v.abs(),
+                    d: if u.v > 0.0 {
+                        u.d
+                    } else if u.v < 0.0 {
+                        -u.d
+                    } else {
+                        return None;
+                    },
+                },
+                _ => return None,
+            }
+        }
+        Expr::Func {
+            kind: FuncKind::Log,
+            args,
+        } if args.len() == 2 => {
+            let u = eval_dual(&args[0], diff_var, env, d, max_depth)?;
+            let b = eval_dual(&args[1], diff_var, env, d, max_depth)?;
+            if u.v <= 0.0 || b.v <= 0.0 {
+                return None;
+            }
+            let lnu = Dual {
+                v: u.v.ln(),
+                d: u.d / u.v,
+            };
+            let lnb = Dual {
+                v: b.v.ln(),
+                d: b.d / b.v,
+            };
+            Dual {
+                v: lnu.v / lnb.v,
+                d: (lnu.d * lnb.v - lnu.v * lnb.d) / (lnb.v * lnb.v),
+            }
+        }
+        _ => return None,
+    };
+    if res.is_finite() { Some(res) } else { None }
+}
+
+/// Evaluate `d^order / d(var)^order (body)` at `env`.
+/// Uses exact forward-mode dual numbers for `order == 1` and high-order central finite differences for `order >= 2`.
+pub fn eval_derivative_real(
+    body: &Expr,
+    var: &str,
+    order: u32,
+    env: &HashMap<String, f64>,
+    depth: usize,
+    max_depth: usize,
+) -> Option<f64> {
+    if order == 0 {
+        return eval_real(body, env, depth, max_depth);
+    }
+    if order == 1 {
+        if let Some(dual) = eval_dual(body, var, env, depth, max_depth) {
+            return Some(dual.d);
+        }
+        // Fallback to 4th-order central difference if expression contains e.g. Sum/Integral/UndefinedFunc
+        let x0 = *env.get(var)?;
+        let h = 1e-4 * x0.abs().max(1.0);
+        let mut e = env.clone();
+        e.insert(var.to_string(), x0 - 2.0 * h);
+        let fm2 = eval_real(body, &e, depth, max_depth)?;
+        e.insert(var.to_string(), x0 - h);
+        let fm1 = eval_real(body, &e, depth, max_depth)?;
+        e.insert(var.to_string(), x0 + h);
+        let fp1 = eval_real(body, &e, depth, max_depth)?;
+        e.insert(var.to_string(), x0 + 2.0 * h);
+        let fp2 = eval_real(body, &e, depth, max_depth)?;
+        let res = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * h);
+        return if res.is_finite() { Some(res) } else { None };
+    }
+    if order == 2 {
+        // 4th-order central difference of exact first derivative (~1e-13 accuracy!)
+        let x0 = *env.get(var)?;
+        let h = 1e-3 * x0.abs().max(1.0);
+        let mut e = env.clone();
+        e.insert(var.to_string(), x0 - 2.0 * h);
+        let dm2 = eval_derivative_real(body, var, 1, &e, depth + 1, max_depth)?;
+        e.insert(var.to_string(), x0 - h);
+        let dm1 = eval_derivative_real(body, var, 1, &e, depth + 1, max_depth)?;
+        e.insert(var.to_string(), x0 + h);
+        let dp1 = eval_derivative_real(body, var, 1, &e, depth + 1, max_depth)?;
+        e.insert(var.to_string(), x0 + 2.0 * h);
+        let dp2 = eval_derivative_real(body, var, 1, &e, depth + 1, max_depth)?;
+        let res = (dm2 - 8.0 * dm1 + 8.0 * dp1 - dp2) / (12.0 * h);
+        return if res.is_finite() { Some(res) } else { None };
+    }
+    if order <= 4 {
+        let x0 = *env.get(var)?;
+        let h = 1e-3 * x0.abs().max(1.0);
+        let mut e = env.clone();
+        e.insert(var.to_string(), x0 + h);
+        let dp = eval_derivative_real(body, var, order - 1, &e, depth + 1, max_depth)?;
+        e.insert(var.to_string(), x0 - h);
+        let dm = eval_derivative_real(body, var, order - 1, &e, depth + 1, max_depth)?;
+        let res = (dp - dm) / (2.0 * h);
+        return if res.is_finite() { Some(res) } else { None };
+    }
+    None
+}
+
+// 16-point Gauss-Legendre nodes and weights on [-1, 1]
+const GL16_X: [f64; 16] = [
+    -0.9894009349916499,
+    -0.9445750230732326,
+    -0.8656312023878318,
+    -0.7554044083550030,
+    -0.6178762444026438,
+    -0.4580167776572274,
+    -0.2816035507792589,
+    -0.0950125098376374,
+    0.0950125098376374,
+    0.2816035507792589,
+    0.4580167776572274,
+    0.6178762444026438,
+    0.7554044083550030,
+    0.8656312023878318,
+    0.9445750230732326,
+    0.9894009349916499,
+];
+
+const GL16_W: [f64; 16] = [
+    0.0271524594117541,
+    0.0622535239386479,
+    0.0951585116824928,
+    0.1246289712555339,
+    0.1495959888165767,
+    0.1691565193950025,
+    0.1826034150449236,
+    0.1894506104550685,
+    0.1894506104550685,
+    0.1826034150449236,
+    0.1691565193950025,
+    0.1495959888165767,
+    0.1246289712555339,
+    0.0951585116824928,
+    0.0622535239386479,
+    0.0271524594117541,
+];
+
+fn composite_gl16<F: FnMut(f64) -> Option<f64>>(a: f64, b: f64, panels: usize, mut f: F) -> Option<f64> {
+    let h = (b - a) / (panels as f64);
+    let mut total = 0.0;
+    for p in 0..panels {
+        let lo = a + (p as f64) * h;
+        let mid = lo + 0.5 * h;
+        let half = 0.5 * h;
+        let mut panel_sum = 0.0;
+        for (&xi, &wi) in GL16_X.iter().zip(GL16_W.iter()) {
+            let x = mid + half * xi;
+            let y = f(x)?;
+            if !y.is_finite() {
+                return None;
+            }
+            panel_sum += wi * y;
+        }
+        total += half * panel_sum;
+    }
+    if total.is_finite() { Some(total) } else { None }
+}
+
+/// Evaluate definite integral `\int_{lo}^{hi} body d(var)` via composite 16-point Gauss-Legendre
+/// quadrature, with automatic variable transformations for semi-infinite and infinite bounds.
+pub fn eval_definite_integral_real(
+    body: &Expr,
+    var: &str,
+    lo_expr: &Expr,
+    hi_expr: &Expr,
+    env: &HashMap<String, f64>,
+    depth: usize,
+    max_depth: usize,
+) -> Option<f64> {
+    let lo = eval_real(lo_expr, env, depth, max_depth)?;
+    let hi = eval_real(hi_expr, env, depth, max_depth)?;
+    if lo == hi {
+        return Some(0.0);
+    }
+    let (a, b, sign) = if lo <= hi {
+        (lo, hi, 1.0)
+    } else {
+        (hi, lo, -1.0)
+    };
+    let mut local = env.clone();
+
+    let val = if a.is_finite() && b.is_finite() {
+        composite_gl16(a, b, 4, |x| {
+            local.insert(var.to_string(), x);
+            eval_real(body, &local, depth + 1, max_depth)
+        })?
+    } else if a.is_finite() && b == f64::INFINITY {
+        // x = a + t / (1 - t), dx = dt / (1 - t)^2, t in [0, 1]
+        composite_gl16(0.0, 1.0, 6, |t| {
+            let omt = 1.0 - t;
+            let x = a + t / omt;
+            local.insert(var.to_string(), x);
+            let y = eval_real(body, &local, depth + 1, max_depth)?;
+            Some(y / (omt * omt))
+        })?
+    } else if a == f64::NEG_INFINITY && b.is_finite() {
+        // x = b - t / (1 - t), dx = dt / (1 - t)^2, t in [0, 1]
+        composite_gl16(0.0, 1.0, 6, |t| {
+            let omt = 1.0 - t;
+            let x = b - t / omt;
+            local.insert(var.to_string(), x);
+            let y = eval_real(body, &local, depth + 1, max_depth)?;
+            Some(y / (omt * omt))
+        })?
+    } else if a == f64::NEG_INFINITY && b == f64::INFINITY {
+        // x = t / (1 - t^2), dx = (1 + t^2) / (1 - t^2)^2 dt, t in [-1, 1]
+        composite_gl16(-1.0, 1.0, 8, |t| {
+            let t2 = t * t;
+            let denom = 1.0 - t2;
+            let x = t / denom;
+            local.insert(var.to_string(), x);
+            let y = eval_real(body, &local, depth + 1, max_depth)?;
+            Some(y * (1.0 + t2) / (denom * denom))
+        })?
+    } else {
+        return None;
+    };
+
+    Some(sign * val)
+}
+
+/// Evaluate `\lim_{var -> point} body` via geometric approach + Richardson extrapolation.
+pub fn eval_limit_real(
+    body: &Expr,
+    var: &str,
+    point_expr: &Expr,
+    dir: LimitDir,
+    env: &HashMap<String, f64>,
+    depth: usize,
+    max_depth: usize,
+) -> Option<f64> {
+    let pt = eval_real(point_expr, env, depth, max_depth)?;
+    let mut local = env.clone();
+
+    let eval_at = |local: &mut HashMap<String, f64>, x: f64| -> Option<f64> {
+        local.insert(var.to_string(), x);
+        eval_real(body, local, depth + 1, max_depth)
+    };
+
+    if pt.is_infinite() {
+        let sgn = if pt.is_sign_positive() { 1.0 } else { -1.0 };
+        let xs = [1e2, 1e3, 1e4, 1e5];
+        let mut vals = Vec::with_capacity(xs.len());
+        for &x in &xs {
+            if let Some(v) = eval_at(&mut local, sgn * x) {
+                if v.is_finite() {
+                    vals.push(v);
+                }
+            }
+        }
+        return extrapolate_sequence(&vals);
+    }
+
+    let one_sided = |local: &mut HashMap<String, f64>, side: f64| -> Option<f64> {
+        let hs = [1e-2, 1e-3, 1e-4, 1e-5];
+        let mut vals = Vec::with_capacity(hs.len());
+        for &h in &hs {
+            if let Some(v) = eval_at(local, pt + side * h) {
+                if v.is_finite() {
+                    vals.push(v);
+                }
+            }
+        }
+        extrapolate_sequence(&vals)
+    };
+
+    match dir {
+        LimitDir::Plus => one_sided(&mut local, 1.0),
+        LimitDir::Minus => one_sided(&mut local, -1.0),
+        LimitDir::Both => {
+            let r = one_sided(&mut local, 1.0);
+            let l = one_sided(&mut local, -1.0);
+            match (l, r) {
+                (Some(lv), Some(rv)) => {
+                    if (lv.is_infinite() && rv.is_infinite() && lv.signum() == rv.signum())
+                        || (lv - rv).abs() <= 1e-4 * lv.abs().max(rv.abs()).max(1.0)
+                    {
+                        Some(0.5 * (lv + rv))
+                    } else {
+                        None
+                    }
+                }
+                (Some(v), None) | (None, Some(v)) => Some(v),
+                (None, None) => None,
+            }
+        }
+    }
+}
+
+fn extrapolate_sequence(vals: &[f64]) -> Option<f64> {
+    if vals.len() < 3 {
+        return None;
+    }
+    let n = vals.len();
+    let v1 = vals[n - 3];
+    let v2 = vals[n - 2];
+    let v3 = vals[n - 1];
+
+    // Check monotonic divergence to +/- infinity
+    if v3.abs() > 1e8 && v2.abs() > 1e5 && v3.abs() > 5.0 * v2.abs() && v2.abs() > 5.0 * v1.abs() {
+        return Some(if v3 > 0.0 { f64::INFINITY } else { f64::NEG_INFINITY });
+    }
+
+    let d1 = (v2 - v1).abs();
+    let d2 = (v3 - v2).abs();
+    let scale = v3.abs().max(1.0);
+
+    // Aitken delta-squared acceleration when converging smoothly
+    if d2 <= 1e-3 * scale && d2 <= d1 * 1.1 + 1e-12 {
+        let denom = v3 - 2.0 * v2 + v1;
+        if denom.abs() > 1e-14 {
+            let aitken = v3 - (v3 - v2) * (v3 - v2) / denom;
+            if aitken.is_finite() && (aitken - v3).abs() <= 10.0 * d2 + 1e-8 {
+                return Some(aitken);
+            }
+        }
+        return Some(v3);
+    }
+    None
 }
 
 /// Round a `f64` to `places` decimal places and compare equality (matching `sympy.Float.round(places)`).

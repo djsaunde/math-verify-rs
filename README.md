@@ -27,7 +27,7 @@ Audited head-to-head against `huggingface/Math-Verify 0.9.0` on **2,000 real ben
 | **Combined `MATH-500` + `Omni-MATH` (2,000 pairs)** | **1,985 / 2,000 (99.25% agreement)** |
 | **False positives on 1,000 negative pairs** | **0 / 1,000 (0.00%)** *(upstream had 2 false positives)* |
 | **`RS=True, UP=False` (10 pairs, all positive)** | All 10 are positive ground-truth solutions where `math-verify-rs` succeeded and upstream failed (e.g. QED `\blacksquare`/`\square` markers, `982,982`, complex cube roots) |
-| **`RS=False, UP=True` (5 pairs)** | 2 negative pairs where upstream falsely accepted; 3 Olympiad prose/`\begin{cases}`/`\lim` answers (handled by opt-in `fallback_to_sympy=True`) |
+| **`RS=False, UP=True` (5 pairs)** | 2 negative pairs where upstream falsely accepted + 3 Olympiad prose/`\begin{cases}`/`\lim` answers |
 | **Wall-clock speed on 2,000 real Olympiad solutions** | Upstream **12.12s** → Rust single-thread **0.078s (155x)** → Rayon 8-core batch **0.020s (592x, 97.6k pairs/s)** |
 
 ### Upstream Unit-Test Compatibility & Correctness
@@ -47,7 +47,11 @@ Profiling `huggingface/Math-Verify` on uncached CoT rollouts revealed:
 `math-verify-rs` replaces the entire stack with:
 1. **Linear-time extraction & normalization (`src/extractor.rs`, `src/normalizer.rs`):** Single-pass math-environment/balanced-brace scanning + DFA regexes (`regex` crate) with priority-aware lazy short-circuiting.
 2. **Bounded recursive-descent parser (`src/lexer.rs`, `src/parser.rs`):** Replaces ANTLR4 Python with hard byte, token, recursion-depth, and AST-node budgets.
-3. **Tiered equivalence engine (`src/simplify.rs`, `src/numeric.rs`, `src/verifier.rs`):** Exact `BigInt`/`BigRational` folding → structural/matrix/set/interval/relation rules (including `relation_to_set` for `1 <= |z| <= 3/2`) → deterministic multi-point real & complex numerical probing for algebraic, trig, radical, and summation identities.
+3. **Tiered pure-Rust evaluation & equivalence engine (`src/simplify.rs`, `src/numeric.rs`, `src/verifier.rs`):**
+   * Exact `BigInt`/`BigRational` folding, exact $n \times n$ matrix determinant/trace/rank/transpose/inverse/powers
+   * Structural set/interval/union/piecewise (`\begin{cases}`) and relation-to-set (`1 <= |z| <= 3/2`) solvers
+   * Native Rust calculus: exact forward-mode **dual-number differentiation** (`\frac{d}{dx}`, `\frac{d^2}{dx^2}`, `\frac{\partial}{\partial x}`), **16-point composite Gauss-Legendre definite integration** (including improper infinite bounds $\int_0^\infty$, $\int_{-\infty}^\infty$), **dual-number antiderivative checking** for indefinite integrals ($\int f(x)\,dx = F(x) + C$), and **geometric + Aitken $\Delta^2$ limit evaluation** ($\lim_{x \to a^{\pm}}$, $\lim_{n \to \infty}$)
+   * Deterministic multi-point real & complex probing for algebraic, trig, radical, and summation identities — **zero SymPy dependency, zero Python escape hatches**
 4. **GIL-free Rayon batch API (`parse_and_verify_batch`, `parse_batch`):** Parallelizes rollout grading across all host CPU cores with zero Python multiprocessing overhead.
 
 ---
@@ -78,14 +82,10 @@ pred = parse(r"Therefore, the final answer is \[\boxed{\frac{1}{\sqrt{2}}}\].")
 assert verify(gold, pred) is True
 
 # High-throughput GIL-free Rayon batch API for RLVR rollouts (200k+ pairs/sec)
-golds = [r"$\frac{1}{2}$", r"$x^2 + 2x + 1$", r"$\tan^2(y) + 1$"]
-preds = [r"Answer: $\boxed{0.5}$", r"Answer: $(x+1)^2$", r"$\sec^2(y)$"]
+golds = [r"$\frac{1}{2}$", r"$x^2 + 2x + 1$", r"$\int_0^\infty e^{-x}\,dx$"]
+preds = [r"Answer: $\boxed{0.5}$", r"Answer: $(x+1)^2$", r"$\boxed{1}$"]
 rewards = parse_and_verify_batch(golds, preds)
 assert rewards == [True, True, True]
-
-# Optional hybrid mode: runs 100% in parallel Rust and delegates only the <0.2%
-# exotic calculus/cases (`\int`, `\lim`, `\begin{cases}`) `False` slice to SymPy
-rewards = parse_and_verify_batch(golds, preds, fallback_to_sympy=True)
 ```
 
 ### Running Tests & Benchmarks
@@ -93,7 +93,7 @@ rewards = parse_and_verify_batch(golds, preds, fallback_to_sympy=True)
 # Rust unit + adversarial budget tests
 cargo test --lib
 
-# Python test suite (200 tests: upstream compat, reward-hacking, adversarial/fuzzing, threading, batch, hybrid fallback)
+# Python test suite (236 tests: upstream compat, calculus/linalg/piecewise, reward-hacking, adversarial/fuzzing, threading, batch)
 .venv/bin/pytest -v tests/
 
 # Synthetic CoT benchmark & real MATH-500 / Omni-MATH differential audit

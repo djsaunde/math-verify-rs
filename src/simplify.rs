@@ -5,7 +5,7 @@ use crate::config::BudgetConfig;
 use crate::numeric::{eval_exact_rational, eval_real, eval_real_const};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 use std::collections::HashMap;
 
 /// Perform bounded bottom-up simplification:
@@ -203,10 +203,46 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                     return Expr::one();
                 }
             }
+            if let Expr::Matrix { rows, cols, data } = &a {
+                if *rows == *cols {
+                    if let Expr::Int(ref e) = b {
+                        if *e == BigInt::from(-1) {
+                            if let Some(inv) = invert_matrix_exact(*rows, data, budget) {
+                                return inv;
+                            }
+                        } else if let Some(k) = e.to_u32() {
+                            if k <= 16 {
+                                if let Some(pk) = power_matrix(*rows, data, k, budget, d, steps) {
+                                    return pk;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(r) = eval_exact_rational(&Expr::Pow(Box::new(a.clone()), Box::new(b.clone())), budget, d) {
                 return rational_to_expr(r);
             }
             Expr::Pow(Box::new(a), Box::new(b))
+        }
+
+        Expr::Transpose(m) => {
+            let m = simplify_inner(*m, budget, d, steps);
+            if let Expr::Matrix { rows, cols, data } = m {
+                let mut tdata = Vec::with_capacity(rows * cols);
+                for c in 0..cols {
+                    for r in 0..rows {
+                        tdata.push(data[r * cols + c].clone());
+                    }
+                }
+                Expr::Matrix {
+                    rows: cols,
+                    cols: rows,
+                    data: tdata,
+                }
+            } else {
+                Expr::Transpose(Box::new(m))
+            }
         }
 
         Expr::Func { kind, args } => {
@@ -221,12 +257,25 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             }
             if kind == FuncKind::Det && args.len() == 1 {
                 if let Expr::Matrix { rows, cols, data } = &args[0] {
-                    if *rows == 2 && *cols == 2 {
-                        let det = Expr::Add(vec![
-                            Expr::Mul(vec![data[0].clone(), data[3].clone()]),
-                            Expr::Neg(Box::new(Expr::Mul(vec![data[1].clone(), data[2].clone()]))),
-                        ]);
-                        return simplify_inner(det, budget, d, steps);
+                    if *rows == *cols {
+                        if let Some(det) = det_matrix(*rows, data, budget, d, steps) {
+                            return det;
+                        }
+                    }
+                }
+            }
+            if kind == FuncKind::Trace && args.len() == 1 {
+                if let Expr::Matrix { rows, cols, data } = &args[0] {
+                    if *rows == *cols {
+                        let diag: Vec<Expr> = (0..*rows).map(|i| data[i * (*cols) + i].clone()).collect();
+                        return simplify_inner(Expr::Add(diag), budget, d, steps);
+                    }
+                }
+            }
+            if kind == FuncKind::Rank && args.len() == 1 {
+                if let Expr::Matrix { rows, cols, data } = &args[0] {
+                    if let Some(rk) = rank_matrix_exact(*rows, *cols, data, budget) {
+                        return Expr::int(rk as i64);
                     }
                 }
             }
@@ -318,6 +367,48 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             upper: Box::new(simplify_inner(*upper, budget, d, steps)),
             body: Box::new(simplify_inner(*body, budget, d, steps)),
         },
+
+        Expr::Derivative { var, order, body } => Expr::Derivative {
+            var,
+            order,
+            body: Box::new(simplify_inner(*body, budget, d, steps)),
+        },
+
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+        } => Expr::Integral {
+            var,
+            lower: lower.map(|l| Box::new(simplify_inner(*l, budget, d, steps))),
+            upper: upper.map(|u| Box::new(simplify_inner(*u, budget, d, steps))),
+            body: Box::new(simplify_inner(*body, budget, d, steps)),
+        },
+
+        Expr::Limit {
+            var,
+            point,
+            dir,
+            body,
+        } => Expr::Limit {
+            var,
+            point: Box::new(simplify_inner(*point, budget, d, steps)),
+            dir,
+            body: Box::new(simplify_inner(*body, budget, d, steps)),
+        },
+
+        Expr::Piecewise(branches) => Expr::Piecewise(
+            branches
+                .into_iter()
+                .map(|(v, c)| {
+                    (
+                        simplify_inner(v, budget, d, steps),
+                        c.map(|x| simplify_inner(x, budget, d, steps)),
+                    )
+                })
+                .collect(),
+        ),
 
         other => other,
     }
@@ -436,6 +527,226 @@ fn mul_with_matrices(
         };
     }
     Some(acc)
+}
+
+/// Exact/symbolic determinant for n x n matrices (exact Gaussian elimination for rational matrices;
+/// cofactor expansion for small symbolic matrices up to 4x4).
+fn det_matrix(
+    n: usize,
+    data: &[Expr],
+    budget: &BudgetConfig,
+    d: usize,
+    steps: &mut usize,
+) -> Option<Expr> {
+    if n == 0 || n > 12 {
+        return None;
+    }
+    if n == 1 {
+        return Some(data[0].clone());
+    }
+    // Fast exact rational Gaussian elimination
+    if let Some(rats) = data
+        .iter()
+        .map(|e| eval_exact_rational(e, budget, d))
+        .collect::<Option<Vec<BigRational>>>()
+    {
+        let mut m = rats;
+        let mut det = BigRational::one();
+        for col in 0..n {
+            let pivot_row = (col..n).find(|&r| !m[r * n + col].is_zero());
+            let Some(pr) = pivot_row else {
+                return Some(Expr::zero());
+            };
+            if pr != col {
+                for k in col..n {
+                    m.swap(col * n + k, pr * n + k);
+                }
+                det = -det;
+            }
+            let piv = m[col * n + col].clone();
+            det *= &piv;
+            if det.numer().bits() > budget.max_bigint_bits
+                || det.denom().bits() > budget.max_bigint_bits
+            {
+                return None;
+            }
+            for r in (col + 1)..n {
+                let factor = m[r * n + col].clone() / &piv;
+                if factor.is_zero() {
+                    continue;
+                }
+                for k in (col + 1)..n {
+                    let sub = &factor * &m[col * n + k];
+                    m[r * n + k] -= sub;
+                }
+            }
+        }
+        return Some(rational_to_expr(det));
+    }
+
+    // Symbolic 2x2 and 3x3 cofactor expansion
+    if n == 2 {
+        let expr = Expr::Add(vec![
+            Expr::Mul(vec![data[0].clone(), data[3].clone()]),
+            Expr::Neg(Box::new(Expr::Mul(vec![data[1].clone(), data[2].clone()]))),
+        ]);
+        return Some(simplify_inner(expr, budget, d, steps));
+    }
+    if n == 3 {
+        let mut terms = Vec::with_capacity(3);
+        for c in 0..3 {
+            let mut minor = Vec::with_capacity(4);
+            for r in 1..3 {
+                for k in 0..3 {
+                    if k != c {
+                        minor.push(data[r * 3 + k].clone());
+                    }
+                }
+            }
+            let mdet = det_matrix(2, &minor, budget, d + 1, steps)?;
+            let term = Expr::Mul(vec![data[c].clone(), mdet]);
+            terms.push(if c % 2 == 1 { Expr::Neg(Box::new(term)) } else { term });
+        }
+        return Some(simplify_inner(Expr::Add(terms), budget, d, steps));
+    }
+    None
+}
+
+/// Exact Gauss-Jordan inverse for square rational matrices up to 10x10.
+fn invert_matrix_exact(n: usize, data: &[Expr], budget: &BudgetConfig) -> Option<Expr> {
+    if n == 0 || n > 10 {
+        return None;
+    }
+    let rats: Vec<BigRational> = data
+        .iter()
+        .map(|e| eval_exact_rational(e, budget, 0))
+        .collect::<Option<Vec<_>>>()?;
+
+    let mut aug = vec![BigRational::zero(); n * 2 * n];
+    for r in 0..n {
+        for c in 0..n {
+            aug[r * (2 * n) + c] = rats[r * n + c].clone();
+        }
+        aug[r * (2 * n) + n + r] = BigRational::one();
+    }
+
+    for col in 0..n {
+        let pr = (col..n).find(|&r| !aug[r * (2 * n) + col].is_zero())?;
+        if pr != col {
+            for k in 0..(2 * n) {
+                aug.swap(col * (2 * n) + k, pr * (2 * n) + k);
+            }
+        }
+        let piv = aug[col * (2 * n) + col].clone();
+        for k in 0..(2 * n) {
+            aug[col * (2 * n) + k] /= &piv;
+        }
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let factor = aug[r * (2 * n) + col].clone();
+            if factor.is_zero() {
+                continue;
+            }
+            for k in 0..(2 * n) {
+                let sub = &factor * &aug[col * (2 * n) + k];
+                aug[r * (2 * n) + k] -= sub;
+                if aug[r * (2 * n) + k].numer().bits() > budget.max_bigint_bits {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut inv_data = Vec::with_capacity(n * n);
+    for r in 0..n {
+        for c in 0..n {
+            inv_data.push(rational_to_expr(aug[r * (2 * n) + n + c].clone()));
+        }
+    }
+    Some(Expr::Matrix {
+        rows: n,
+        cols: n,
+        data: inv_data,
+    })
+}
+
+/// Exact rank via row reduction for rational matrices up to 12x12.
+fn rank_matrix_exact(rows: usize, cols: usize, data: &[Expr], budget: &BudgetConfig) -> Option<usize> {
+    if rows == 0 || cols == 0 || rows > 12 || cols > 12 {
+        return None;
+    }
+    let mut m: Vec<BigRational> = data
+        .iter()
+        .map(|e| eval_exact_rational(e, budget, 0))
+        .collect::<Option<Vec<_>>>()?;
+    let mut rank = 0usize;
+    for col in 0..cols {
+        if rank >= rows {
+            break;
+        }
+        let Some(pr) = (rank..rows).find(|&r| !m[r * cols + col].is_zero()) else {
+            continue;
+        };
+        if pr != rank {
+            for k in col..cols {
+                m.swap(rank * cols + k, pr * cols + k);
+            }
+        }
+        let piv = m[rank * cols + col].clone();
+        for r in (rank + 1)..rows {
+            let factor = m[r * cols + col].clone() / &piv;
+            if factor.is_zero() {
+                continue;
+            }
+            for k in col..cols {
+                let sub = &factor * &m[rank * cols + k];
+                m[r * cols + k] -= sub;
+            }
+        }
+        rank += 1;
+    }
+    Some(rank)
+}
+
+/// Repeated squaring integer power `A^k` for square matrices.
+fn power_matrix(
+    n: usize,
+    data: &[Expr],
+    mut exp: u32,
+    budget: &BudgetConfig,
+    d: usize,
+    steps: &mut usize,
+) -> Option<Expr> {
+    if n == 0 || n > 10 {
+        return None;
+    }
+    // Identity matrix
+    let mut id = vec![Expr::zero(); n * n];
+    for i in 0..n {
+        id[i * n + i] = Expr::one();
+    }
+    let mut result = Expr::Matrix {
+        rows: n,
+        cols: n,
+        data: id,
+    };
+    let mut base = Expr::Matrix {
+        rows: n,
+        cols: n,
+        data: data.to_vec(),
+    };
+    while exp > 0 {
+        if exp & 1 == 1 {
+            result = mul_with_matrices(&[result, base.clone()], budget, d, steps)?;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = mul_with_matrices(&[base.clone(), base], budget, d, steps)?;
+        }
+    }
+    Some(result)
 }
 
 /// Real interval with numeric bounds for exact set intersection/union normalization.
