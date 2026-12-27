@@ -5,7 +5,7 @@ use crate::config::BudgetConfig;
 use crate::numeric::{eval_exact_rational, eval_real_const};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
 
 /// Perform bounded bottom-up simplification:
 /// - Fold exact rational arithmetic (within bit budget)
@@ -934,12 +934,96 @@ impl NumInterval {
     }
 
     fn to_expr(&self) -> Expr {
+        if self.is_empty() {
+            return Expr::EmptySet;
+        }
+        // Canonicalize closed degenerate singleton `[a, a]` to `FiniteSet([a])` so `2x = 2 == {1}`!
+        if !self.left_open
+            && !self.right_open
+            && self.start == self.end
+            && self.start.is_finite()
+        {
+            return Expr::FiniteSet(vec![self.start_expr.clone()]);
+        }
         Expr::Interval {
             start: Box::new(self.start_expr.clone()),
             end: Box::new(self.end_expr.clone()),
             left_open: self.left_open,
             right_open: self.right_open,
         }
+    }
+}
+
+fn eval_interval_endpoint(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::Const(MathConst::Infinity) => Some(f64::INFINITY),
+        Expr::Const(MathConst::NegInfinity) => Some(f64::NEG_INFINITY),
+        Expr::Neg(inner) if matches!(inner.as_ref(), Expr::Const(MathConst::Infinity)) => {
+            Some(f64::NEG_INFINITY)
+        }
+        Expr::Neg(inner) if matches!(inner.as_ref(), Expr::Const(MathConst::NegInfinity)) => {
+            Some(f64::INFINITY)
+        }
+        _ => eval_real_const(e),
+    }
+}
+
+fn collect_interval_leaves(expr: &Expr, out: &mut Vec<NumInterval>) -> bool {
+    match expr {
+        Expr::EmptySet => true,
+        Expr::Interval {
+            start,
+            end,
+            left_open,
+            right_open,
+        } => {
+            let (Some(s), Some(e)) = (eval_interval_endpoint(start), eval_interval_endpoint(end))
+            else {
+                return false;
+            };
+            if s.is_nan() || e.is_nan() {
+                return false;
+            }
+            out.push(NumInterval {
+                start: s,
+                end: e,
+                left_open: *left_open,
+                right_open: *right_open,
+                start_expr: (**start).clone(),
+                end_expr: (**end).clone(),
+            });
+            true
+        }
+        Expr::Union(items) => items.iter().all(|it| collect_interval_leaves(it, out)),
+        _ => false,
+    }
+}
+
+/// Canonicalize unions of real intervals (e.g. `[0, 1] U [1, 2]` -> `[0, 2]`) and closed/half-open
+/// degenerate intervals (`[1, 1]` -> `{1}`, `[1, 1)` -> `EmptySet`). Leaves bare open `(a, b)`
+/// untouched so ordered pairs like `(3, 1)` are never collapsed to `EmptySet`.
+pub fn normalize_interval_set(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Union(_) => {}
+        Expr::Interval {
+            left_open: false, ..
+        }
+        | Expr::Interval {
+            right_open: false, ..
+        } => {}
+        _ => return None,
+    }
+    let mut ivs = Vec::new();
+    if !collect_interval_leaves(expr, &mut ivs) {
+        return None;
+    }
+    let merged = normalize_intervals(ivs);
+    if merged.is_empty() {
+        Some(Expr::EmptySet)
+    } else if merged.len() == 1 {
+        Some(merged[0].to_expr())
+    } else {
+        Some(Expr::Union(merged.iter().map(|i| i.to_expr()).collect()))
     }
 }
 
@@ -1092,19 +1176,40 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
         return Some(ivs);
     }
 
-    // Case 2: Exact structural affine extraction `a * var + b op 0` (fixes P1-01 & P1-02)
+    // Case 2: Exact structural affine extraction `a * var + b op 0` (fixes P1-01 & P1-02).
+    // Use exact rational sign/value when available so scaled inequalities like `x / 10^13 > 0` work!
     let diff = Expr::Add(vec![(**lhs).clone(), Expr::Neg(Box::new((**rhs).clone()))]);
     let (a_expr_raw, b_expr_raw) = extract_affine(&diff, var, 0, budget.max_depth)?;
     let a_expr = simplify_basic(a_expr_raw, budget);
     let b_expr = simplify_basic(b_expr_raw, budget);
-    let slope = eval_real_const(&a_expr)?;
-    let intercept = eval_real_const(&b_expr)?;
-    if !slope.is_finite() || !intercept.is_finite() || slope.abs() < 1e-12 {
-        return None;
-    }
+    let (slope_neg, bound) = if let Some(ra) = eval_exact_rational(&a_expr, budget, 0) {
+        if ra.is_zero() {
+            return None;
+        }
+        let b_val = if let Some(rb) = eval_exact_rational(&b_expr, budget, 0) {
+            (-rb / &ra).to_f64()?
+        } else {
+            let intercept = eval_real_const(&b_expr)?;
+            let slope = ra.to_f64()?;
+            if !intercept.is_finite() || !slope.is_finite() || slope == 0.0 {
+                return None;
+            }
+            -intercept / slope
+        };
+        if !b_val.is_finite() {
+            return None;
+        }
+        (ra.is_negative(), b_val)
+    } else {
+        let slope = eval_real_const(&a_expr)?;
+        let intercept = eval_real_const(&b_expr)?;
+        if !slope.is_finite() || !intercept.is_finite() || slope.abs() < 1e-12 {
+            return None;
+        }
+        (slope < 0.0, -intercept / slope)
+    };
 
     // Solve `slope * x + intercept op 0` -> `x op' (-intercept / slope)`
-    let bound = -intercept / slope;
     let bound_expr = if let (Expr::Symbol(s), other) | (other, Expr::Symbol(s)) = (&**lhs, &**rhs) {
         if s == var && !other.free_symbols().contains(var) {
             other.clone()
@@ -1121,7 +1226,7 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
         )
     };
 
-    let eff_op = if slope < 0.0 { op.flip() } else { *op };
+    let eff_op = if slope_neg { op.flip() } else { *op };
     let ivs = match eff_op {
         RelOp::Lt => vec![NumInterval {
             start: f64::NEG_INFINITY,

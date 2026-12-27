@@ -687,11 +687,18 @@ fn collect_expr_candidates_from<'a>(
             }
         }
 
-        // Reject markdown bold delimiters mis-matched as `**` exponentiation (`**2** 3`, P2-11)
-        let expr_str = caps.name("expr").map(|x| x.as_str());
-        if let Some(es) = expr_str {
-            if es.contains("** ") || es.contains(" **") {
-                continue;
+        // Reject markdown bold delimiters mis-matched as `**` exponentiation (`**2** 3`, `2 **3**`),
+        // while preserving valid spaced exponentiation (`2 ** 3`, `**2 ** 3**`).
+        let expr_match = caps.name("expr");
+        let expr_str = expr_match.map(|x| x.as_str());
+        if let Some(em) = expr_match {
+            let es = em.as_str();
+            if es.contains("**") {
+                let left_bold = pred[..em.start()].ends_with("**");
+                let right_bold = pred[em.end()..].starts_with("**");
+                if left_bold != right_bold {
+                    continue;
+                }
             }
         }
 

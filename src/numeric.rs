@@ -40,7 +40,11 @@ pub fn gamma_f64(x: f64) -> f64 {
         a += coeff / (z + i as f64);
     }
     let t = z + G + 0.5;
-    (2.0 * PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * a
+    if a <= 0.0 {
+        return f64::NAN;
+    }
+    let log_gamma = 0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + a.ln();
+    log_gamma.exp()
 }
 
 /// Complex Gamma via Lanczos approximation.
@@ -70,7 +74,11 @@ pub fn gamma_c64(z: Complex64) -> Complex64 {
         a += Complex64::new(coeff, 0.0) / (zm1 + Complex64::new(i as f64, 0.0));
     }
     let t = zm1 + Complex64::new(G + 0.5, 0.0);
-    Complex64::new((2.0 * PI).sqrt(), 0.0) * t.powc(zm1 + Complex64::new(0.5, 0.0)) * (-t).exp() * a
+    let log_gamma = Complex64::new(0.5 * (2.0 * PI).ln(), 0.0)
+        + (zm1 + Complex64::new(0.5, 0.0)) * t.ln()
+        - t
+        + a.ln();
+    log_gamma.exp()
 }
 
 /// Deterministic smooth test oracle for undefined functions `f(x)`, `F_{k}`, etc.
@@ -374,8 +382,8 @@ pub fn eval_real_budgeted(
             upper: Some(hi),
             body,
         } => {
-            let vname = var.as_deref().unwrap_or("x");
-            eval_definite_integral_real_budgeted(body, vname, lo, hi, env, d, max_depth, budget)
+            let vname = Expr::resolved_integral_var(var, body).unwrap_or_else(|| "x".to_string());
+            eval_definite_integral_real_budgeted(body, &vname, lo, hi, env, d, max_depth, budget)
         }
         Expr::Limit {
             var,
@@ -748,16 +756,21 @@ pub fn eval_exact_rational(expr: &Expr, budget: &BudgetConfig, depth: usize) -> 
                 return None;
             }
             let exp_i32 = vb.to_integer().to_i32()?;
-            // Guard against huge exponents like 9^(9^9) before computing
-            let abs_exp = exp_i32.unsigned_abs() as u64;
-            let base_bits = va.numer().bits().max(va.denom().bits()).max(1);
-            if abs_exp > 0 && base_bits.saturating_mul(abs_exp) > budget.max_bigint_bits {
-                return None;
+            if exp_i32 == 0 {
+                return Some(BigRational::from_integer(BigInt::from(1)));
             }
             if exp_i32 < 0 && va.is_zero() {
                 return None;
             }
-            va.pow(exp_i32)
+            let abs_exp = exp_i32.unsigned_abs();
+            let (base_num, base_den) = if exp_i32 > 0 {
+                (va.numer().clone(), va.denom().clone())
+            } else {
+                (va.denom().clone(), va.numer().clone())
+            };
+            let num = pow_bigint_bounded(base_num, abs_exp, budget.max_bigint_bits)?;
+            let den = pow_bigint_bounded(base_den, abs_exp, budget.max_bigint_bits)?;
+            BigRational::new(num, den)
         }
         Expr::Func {
             kind: FuncKind::Factorial,
@@ -1128,7 +1141,15 @@ fn eval_dual_budgeted(
                     }
                 }
                 FuncKind::Cbrt => {
-                    // At u.v == 0 (e.g. `cbrt(x^3)` at x=0), derivative via chain rule is 0/0 indeterminate!
+                    // Real-domain identity: `cbrt(u^3) == u` everywhere on R (including u == 0!).
+                    if let Expr::Pow(inner_base, inner_exp) = &args[0] {
+                        if matches!(inner_exp.as_ref(), Expr::Int(n) if *n == BigInt::from(3)) {
+                            return eval_dual_budgeted(
+                                inner_base, diff_var, env, d, max_depth, budget,
+                            );
+                        }
+                    }
+                    // At u.v == 0 for non-cubic arguments (e.g. `cbrt(x)` at x=0), derivative is infinite!
                     if u.v == 0.0 {
                         return DualEval::NonDiff;
                     }
@@ -1151,7 +1172,26 @@ fn eval_dual_budgeted(
                     }
                 }
                 FuncKind::Floor | FuncKind::Ceil | FuncKind::Sign => {
-                    return DualEval::NonDiff;
+                    // Constant step functions independent of `diff_var` (e.g. `x + floor(pi)`) have derivative 0.
+                    if !args[0].free_symbols().contains(diff_var) {
+                        let cval = match kind {
+                            FuncKind::Floor => u.v.floor(),
+                            FuncKind::Ceil => u.v.ceil(),
+                            FuncKind::Sign => {
+                                if u.v > 0.0 {
+                                    1.0
+                                } else if u.v < 0.0 {
+                                    -1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        Dual { v: cval, d: 0.0 }
+                    } else {
+                        return DualEval::NonDiff;
+                    }
                 }
                 _ => return DualEval::Unsupported,
             }
@@ -1359,7 +1399,7 @@ pub fn eval_definite_integral_real_budgeted(
     if depth > max_depth || !budget.tick() {
         return None;
     }
-    if body.contains_discontinuous_step() {
+    if body.contains_discontinuous_step_of(var) {
         return None;
     }
     let lo = eval_real_budgeted(lo_expr, env, depth, max_depth, budget)?;
@@ -1501,15 +1541,18 @@ pub fn eval_limit_real_budgeted(
     if pt.is_infinite() {
         let sgn = if pt.is_sign_positive() { 1.0 } else { -1.0 };
         let run_inf_seq = |base: f64, ratio: f64, local: &mut HashMap<String, f64>, budget: &mut EvalBudget| -> Option<f64> {
-            let mut vals = Vec::with_capacity(7);
+            let mut vals = Vec::with_capacity(9);
             let mut x = base;
-            for _ in 0..7 {
+            for _ in 0..9 {
                 if let Some(v) = eval_at(local, sgn * x, budget) {
                     if v.is_finite() {
                         vals.push(v);
                     }
                 }
                 x *= ratio;
+                if !x.is_finite() || x > 5e6 {
+                    break;
+                }
             }
             extrapolate_sequence(&vals)
         };
@@ -1619,7 +1662,61 @@ fn extrapolate_sequence(vals: &[f64]) -> Option<f64> {
         }
         return Some(v3);
     }
+
+    // Slow but strictly geometric contraction (e.g. `1/sqrt(x)` or `x^{-1/4}` as `x -> +oo`):
+    // validate with two successive Aitken estimates agreeing tightly.
+    if d0 > 1e-12 && d1 > 1e-12 && d2 > 1e-12 && d2 < 0.92 * d1 && d1 < 0.92 * d0 {
+        let r1 = d1 / d0;
+        let r2 = d2 / d1;
+        if (r2 - r1).abs() <= 0.15 {
+            let denom1 = v2 - 2.0 * v1 + v0;
+            let denom2 = v3 - 2.0 * v2 + v1;
+            if denom1.abs() > 1e-14 && denom2.abs() > 1e-14 {
+                let a1 = v2 - (v2 - v1) * (v2 - v1) / denom1;
+                let a2 = v3 - (v3 - v2) * (v3 - v2) / denom2;
+                if a1.is_finite()
+                    && a2.is_finite()
+                    && (a2 - a1).abs() <= 1e-3 * a2.abs().max(1.0)
+                {
+                    return Some(a2);
+                }
+            }
+        }
+    }
     None
+}
+
+/// Checked binary exponentiation for `BigInt` enforcing exact bit-length bounds at every step.
+fn pow_bigint_bounded(mut base: BigInt, mut exp: u32, max_bits: u64) -> Option<BigInt> {
+    if exp == 0 {
+        return Some(BigInt::from(1));
+    }
+    if base.is_zero() {
+        return Some(BigInt::from(0));
+    }
+    let abs_bits = base.bits();
+    // Exact lower bound on bit-length of |base|^exp: `(abs_bits - 1) * exp + 1` for |base| >= 2
+    if abs_bits >= 2 && (abs_bits - 1).saturating_mul(exp as u64) >= max_bits {
+        return None;
+    }
+    let mut acc = BigInt::from(1);
+    loop {
+        if (exp & 1) == 1 {
+            acc *= &base;
+            if acc.bits() > max_bits {
+                return None;
+            }
+        }
+        exp >>= 1;
+        if exp == 0 {
+            break;
+        }
+        base = &base * &base;
+        if base.bits() > max_bits {
+            return None;
+        }
+    }
+    Some(acc)
 }
 
 /// Round an exact `BigRational` to `places` decimal places as an exact `BigInt` scaled by `10^places`.

@@ -98,7 +98,7 @@ impl RelOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Expr {
     /// Exact arbitrary-precision integer.
     Int(BigInt),
@@ -208,6 +208,15 @@ pub enum ParsedItem {
     Expr(Expr),
     Str(String),
 }
+
+impl PartialEq for Expr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_structural(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Expr {}
 
 impl Expr {
     pub fn int(v: i64) -> Self {
@@ -804,34 +813,57 @@ impl Expr {
         }
     }
 
-    /// True if the expression contains discontinuous step functions (`floor`, `ceil`, `sign`).
-    pub fn contains_discontinuous_step(&self) -> bool {
+    /// True if the expression contains discontinuous step functions (`floor`, `ceil`, `sign`)
+    /// whose argument actually depends on `var`.
+    pub fn contains_discontinuous_step_of(&self, var: &str) -> bool {
         match self {
             Expr::Func {
                 kind: FuncKind::Floor | FuncKind::Ceil | FuncKind::Sign,
-                ..
-            } => true,
+                args,
+            } => args.iter().any(|a| a.free_symbols().contains(var)),
             Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => {
-                a.contains_discontinuous_step()
+                a.contains_discontinuous_step_of(var)
             }
             Expr::Add(v)
             | Expr::Mul(v)
             | Expr::Tuple(v)
             | Expr::FiniteSet(v)
-            | Expr::And(v) => v.iter().any(|x| x.contains_discontinuous_step()),
+            | Expr::And(v) => v.iter().any(|x| x.contains_discontinuous_step_of(var)),
             Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) => {
-                a.contains_discontinuous_step() || b.contains_discontinuous_step()
+                a.contains_discontinuous_step_of(var) || b.contains_discontinuous_step_of(var)
             }
             Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
-                args.iter().any(|x| x.contains_discontinuous_step())
+                args.iter().any(|x| x.contains_discontinuous_step_of(var))
             }
             Expr::Derivative { body, .. } | Expr::Integral { body, .. } => {
-                body.contains_discontinuous_step()
+                body.contains_discontinuous_step_of(var)
             }
-            Expr::Sum { body, .. } | Expr::Prod { body, .. } | Expr::Limit { body, .. } => {
-                body.contains_discontinuous_step()
+            Expr::Sum {
+                var: bv, body, ..
             }
+            | Expr::Prod {
+                var: bv, body, ..
+            }
+            | Expr::Limit {
+                var: bv, body, ..
+            } => bv != var && body.contains_discontinuous_step_of(var),
             _ => false,
+        }
+    }
+
+    /// Resolve the integration variable consistently across free-symbol collection,
+    /// substitution, differentiation, and numerical integration.
+    pub fn resolved_integral_var(var: &Option<String>, body: &Expr) -> Option<String> {
+        if let Some(v) = var {
+            return Some(v.clone());
+        }
+        let free = body.free_symbols();
+        if free.contains("x") {
+            Some("x".to_string())
+        } else if free.len() == 1 {
+            free.into_iter().next()
+        } else {
+            None
         }
     }
 
@@ -922,8 +954,8 @@ impl Expr {
                     u.collect_free_symbols(out, bound);
                 }
                 let mut inner = bound.clone();
-                if let Some(v) = var {
-                    inner.insert(v.clone());
+                if let Some(v) = Expr::resolved_integral_var(var, body) {
+                    inner.insert(v);
                 }
                 body.collect_free_symbols(out, &inner);
             }
@@ -1052,10 +1084,10 @@ impl Expr {
                 upper,
                 body,
             } => {
-                let (new_var, inner) = match var {
+                let (new_var, inner) = match Expr::resolved_integral_var(var, body) {
                     Some(v) => {
-                        let (nv, m) = capture_avoiding_binder(v, map, body);
-                        (Some(nv), m)
+                        let (nv, m) = capture_avoiding_binder(&v, map, body);
+                        (if var.is_some() { Some(nv) } else { Some(nv) }, m)
                     }
                     None => (None, map.clone()),
                 };

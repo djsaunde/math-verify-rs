@@ -42,8 +42,8 @@ Evaluated against `huggingface/Math-Verify 0.9.0` on 5,698 real pairs (positive 
 | `HuggingFaceH4/MATH-500` | 1,000 | 100.00% (1,000 / 1,000) |
 | `openai/gsm8k` (test) | 2,638 | 99.85% (2,634 / 2,638) |
 | `HuggingFaceH4/aime_2024` | 60 | 98.33% (59 / 60) |
-| `KbsdJames/Omni-MATH` (1k) | 2,000 | 97.45% (1,949 / 2,000) |
-| **Total** | **5,698** | **99.02% (5,642 / 5,698)** |
+| `KbsdJames/Omni-MATH` (1k) | 2,000 | 97.40% (1,948 / 2,000) |
+| **Total** | **5,698** | **99.00% (5,641 / 5,698)** |
 
 * **Speed on the 5,698 pairs:** 22.71s upstream vs. **0.087s** single-threaded (~261x, 65k pairs/s) and **0.019s** Rayon batch (~1,212x, ~304k pairs/s).
 * **Uncached CoT microbenchmark** (`benches/bench_vs_upstream.py`): 40.5 pairs/s upstream vs. **67.4k pairs/s** single-threaded (14.8 µs mean) and **244k pairs/s** batched (~6,000x).

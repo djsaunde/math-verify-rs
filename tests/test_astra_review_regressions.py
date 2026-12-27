@@ -267,3 +267,61 @@ def test_astra_round2_edge_cases():
     # P1: finite plateau limit not misclassified as infinity
     assert V(r"\lim_{x\to 0}\frac{1}{x^2+10^{-20}}", r"\infty") is False
 
+
+def test_astra_round3_frontend_and_math_regressions():
+    # Pass A #1: valid spaced exponentiation vs markdown bold
+    assert verify(L("8"), parse("2 ** 3", [ExprExtractionConfig()])) is True
+    assert verify(L("8"), parse("**2** 3", [ExprExtractionConfig()])) is False
+
+    # Pass A #2, #3, #4: nested shorthand frac, \sqrt\pi, 1 + sqrt(9)
+    assert verify(
+        L(r"\frac{1}{6}"),
+        parse(r"$\frac{\frac12}{3}$", [LatexExtractionConfig()], fallback_mode="no_fallback"),
+    ) is True
+    assert V(r"\sqrt\pi", r"\sqrt{\pi}") is True
+    assert V("1 + sqrt(9)", "4") is True
+
+    # Pass A #5, #6, #7: fractional limit point, 2|x|, align environment
+    assert V(r"\lim_{x\to 1/2} x", r"\frac{1}{2}") is True
+    assert V(r"\lim_{x\to 1/2^+} x", r"\frac{1}{2}") is True
+    assert V("2|x|", r"2 \cdot |x|") is True
+    assert V(r"\begin{align}x&=1\end{align}", "x=1") is True
+    assert V(r"\begin{align*}x&=2+3\\&=5\end{align*}", "5") is True
+
+    # Pass A #8, #9: units "cm 2" and tab before decimal
+    assert V("5 cm 2", "5") is True
+    assert V("1+\t.25", "1.25") is True
+
+    # Pass B #2: atomic decimal vs symbolic derivative
+    assert V("1.0", r"\frac{d}{dx} x") is True
+    assert V("1.0", "x") is False
+
+    # Pass B #3: exact exponentiation inside 4096-bit budget
+    assert V("2^{2050}", "4^{1025}") is True
+
+    # Pass B #4: indefinite integrals under strict=False vs strict=True
+    assert verify(L(r"\int x\,dx"), L(r"\int y\,dy"), strict=False) is True
+    assert verify(L(r"\int x\,dx"), L(r"\int y\,dy"), strict=True) is False
+    assert verify(L(r"\int x\,dx"), L(r"\int (y+x)\,dy"), strict=False) is False
+
+    # Pass B #5: constant step function in antiderivative allowed, variable step rejected
+    assert V(r"\int 1\,dx", r"x + \lfloor\pi\rfloor") is True
+    assert V(r"\int 2x\,dx", r"x^2 + \lfloor x\rfloor") is False
+
+    # Pass B #7: slow geometric limit at infinity
+    assert V("0", r"\lim_{x\to\infty} \frac{1}{\sqrt{x}}") is True
+
+    # Pass B #8: Gamma(171) / 170! without intermediate overflow
+    assert V("1", r"\frac{\Gamma(171)}{170!}") is True
+
+    # Pass B #9, #10, #12: singleton interval, union merge, tiny slope
+    assert V("2x=2", r"\{1\}") is True
+    assert V("[0,2]", r"[0,1] \cup [1,2]") is True
+    assert V("[0,2]", r"[0,1) \cup (1,2]") is False
+    assert V(r"\frac{x}{10^{13}} > 0", r"(0, \infty)") is True
+
+    # Pass B #15: non-strict bijection preserves positional tuple matching
+    assert verify(L("(x, y, z)"), L("(c, b, a)"), strict=False) is True
+    assert verify(L("(x, x)"), L("(a, b)"), strict=False) is False
+
+

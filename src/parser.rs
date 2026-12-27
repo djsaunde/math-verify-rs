@@ -16,6 +16,8 @@ struct Parser<'a> {
     budget: BudgetConfig,
     treat_as_complex: bool,
     bound_vars: Vec<String>,
+    in_abs_pipes: usize,
+    in_limit_point: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -28,6 +30,22 @@ impl<'a> Parser<'a> {
             budget,
             treat_as_complex,
             bound_vars: Vec::new(),
+            in_abs_pipes: 0,
+            in_limit_point: false,
+        }
+    }
+
+    #[inline]
+    fn is_limit_dir_superscript(&self) -> bool {
+        match self.peek_at(1) {
+            Some(Token::Plus | Token::Minus) => {
+                matches!(self.peek_at(2), Some(Token::RBrace) | None)
+            }
+            Some(Token::LBrace) => {
+                matches!(self.peek_at(2), Some(Token::Plus | Token::Minus))
+                    && matches!(self.peek_at(3), Some(Token::RBrace))
+            }
+            _ => false,
         }
     }
 
@@ -348,7 +366,10 @@ impl<'a> Parser<'a> {
                         args: vec![left, right],
                     };
                 }
-                Some(tok) if can_start_implicit_mul(tok) => {
+                Some(tok)
+                    if can_start_implicit_mul(tok)
+                        || (self.in_abs_pipes == 0 && matches!(tok, Token::Pipe)) =>
+                {
                     // Check mixed-number juxtaposition: `15\frac{39}{40}` -> `15 + 39/40`,
                     // `-15\frac{39}{40}` -> `-(15 + 39/40)` (matching latex2sympy2_extended).
                     let next_is_frac = matches!(tok, Token::Cmd(c) if c == "frac");
@@ -421,6 +442,11 @@ impl<'a> Parser<'a> {
 
         if matches!(self.peek(), Some(Token::Caret | Token::DoubleStar)) {
             let is_caret = matches!(self.peek(), Some(Token::Caret));
+            // Reserve terminal `^+`, `^-`, `^{+}`, `^{-}` inside `\lim_{x \to a^+}` for direction!
+            if is_caret && self.in_limit_point && self.is_limit_dir_superscript() {
+                self.leave();
+                return Ok(base);
+            }
             self.next();
 
             // Check for degree notation `90^\circ` or `90^{\circ}`
@@ -912,21 +938,13 @@ impl<'a> Parser<'a> {
                         }
                         if matches!(self.peek(), Some(Token::To)) {
                             self.next();
-                            // Parse limit point without letting `0^+` / `0^-` get eaten as an exponent!
-                            point = if matches!(self.peek(), Some(Token::Minus)) {
-                                self.next();
-                                let inner = self.parse_primary()?;
-                                if matches!(inner, Expr::Const(MathConst::Infinity)) {
-                                    Expr::Const(MathConst::NegInfinity)
-                                } else {
-                                    Expr::Neg(Box::new(inner))
-                                }
-                            } else if matches!(self.peek(), Some(Token::Plus)) {
-                                self.next();
-                                self.parse_primary()?
-                            } else {
-                                self.parse_primary()?
-                            };
+                            // Parse full arithmetic approach point (e.g. `1/2`, `\pi/2`, `-\infty`)
+                            // while reserving terminal `^+`/`^-` for the directional superscript!
+                            let prev_lim = self.in_limit_point;
+                            self.in_limit_point = true;
+                            let pt_res = self.parse_add();
+                            self.in_limit_point = prev_lim;
+                            point = pt_res?;
                             // Optional directional superscript `0^+` / `0^-` / `0^{+}` / `0^{-}`
                             if matches!(self.peek(), Some(Token::Caret)) {
                                 self.next();
@@ -1282,10 +1300,14 @@ impl<'a> Parser<'a> {
 
     fn parse_abs_pipes(&mut self) -> Result<Expr, ParseError> {
         self.next(); // consume `|`
-        let inner = self.parse_add()?;
-        if matches!(self.peek(), Some(Token::Pipe)) {
-            self.next();
+        self.in_abs_pipes += 1;
+        let inner_res = self.parse_add();
+        self.in_abs_pipes = self.in_abs_pipes.saturating_sub(1);
+        let inner = inner_res?;
+        if !matches!(self.peek(), Some(Token::Pipe)) {
+            return Err(ParseError::UnexpectedToken("expected closing `|`".into()));
         }
+        self.next();
         self.bump_node()?;
         Ok(Expr::Func {
             kind: FuncKind::Abs,
@@ -1352,18 +1374,73 @@ impl<'a> Parser<'a> {
         }
 
         if !is_matrix {
-            // For `cases`, `align*`, etc., parse contents up to `\end{...}`
-            let mut items = Vec::new();
-            while let Some(tok) = self.peek() {
-                if matches!(tok, Token::EndEnv(_)) {
-                    self.next();
-                    break;
+            // For `align`, `align*`, `aligned`, `gather`, `eqnarray`, etc.:
+            // split on top-level `\\` rows and strip top-level `&` alignment tabs
+            // while preserving nested `\begin{pmatrix}...\end{pmatrix}` tokens.
+            let mut row_slices: Vec<Vec<Token>> = vec![Vec::new()];
+            let mut env_depth = 0usize;
+            while let Some(tok) = self.peek().cloned() {
+                match &tok {
+                    Token::BeginEnv(_) => {
+                        env_depth += 1;
+                        self.next();
+                        row_slices.last_mut().unwrap().push(tok);
+                    }
+                    Token::EndEnv(_) => {
+                        self.next();
+                        if env_depth == 0 {
+                            break;
+                        }
+                        env_depth -= 1;
+                        row_slices.last_mut().unwrap().push(tok);
+                    }
+                    Token::RowSep if env_depth == 0 => {
+                        self.next();
+                        if !row_slices.last().unwrap().is_empty() {
+                            row_slices.push(Vec::new());
+                        }
+                    }
+                    Token::ColSep if env_depth == 0 => {
+                        self.next();
+                    }
+                    _ => {
+                        self.next();
+                        row_slices.last_mut().unwrap().push(tok);
+                    }
                 }
-                if matches!(tok, Token::RowSep | Token::ColSep) {
-                    self.next();
+            }
+            let mut items = Vec::new();
+            for row in row_slices {
+                if row.is_empty() {
                     continue;
                 }
-                items.push(self.parse_relation()?);
+                let starts_with_eq = matches!(row.first(), Some(Token::Eq));
+                let sub_slice = if starts_with_eq { &row[1..] } else { &row[..] };
+                if sub_slice.is_empty() {
+                    continue;
+                }
+                let mut sub = Parser::new(sub_slice, self.budget, self.treat_as_complex);
+                sub.depth = self.depth;
+                sub.nodes = self.nodes;
+                sub.bound_vars = self.bound_vars.clone();
+                let expr = sub.parse_relation()?;
+                self.nodes = sub.nodes;
+                if starts_with_eq {
+                    if let Some(Expr::Relation {
+                        op: RelOp::Eq,
+                        lhs,
+                        ..
+                    }) = items.last()
+                    {
+                        items.push(Expr::Relation {
+                            op: RelOp::Eq,
+                            lhs: lhs.clone(),
+                            rhs: Box::new(expr),
+                        });
+                        continue;
+                    }
+                }
+                items.push(expr);
             }
             if items.is_empty() {
                 return Err(ParseError::InvalidSyntax(format!("empty env {}", env)));

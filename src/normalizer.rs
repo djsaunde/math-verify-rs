@@ -176,7 +176,7 @@ static UNITS_RE: Lazy<Regex> = Lazy::new(|| {
 static MALFORMED_POW_PAREN_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\^\s?\(([^()]*)\)").unwrap());
 static MALFORMED_SQRT_PAREN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(^|[^\\])sqrt\s?\(([^()]*)\)").unwrap());
+    Lazy::new(|| Regex::new(r"(?:(?P<bs>\\)|(?P<pre>^|[^\\a-zA-Z]))sqrt\s?\((?P<arg>[^()]*)\)").unwrap());
 static MALFORMED_FRAC_DD_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\\frac\s?(\d)\s?(\d+)").unwrap());
 static MALFORMED_LOG_DD_RE: Lazy<Regex> =
@@ -472,10 +472,27 @@ fn fix_sqrt(text: &str) -> String {
         let mut chars = trimmed.chars();
         if let Some(first) = chars.next() {
             if first != '{' && first != '[' {
-                out.push_str("\\sqrt{");
-                out.push(first);
-                out.push('}');
-                out.push_str(chars.as_str());
+                if first == '\\' {
+                    // Consume a full LaTeX control sequence (e.g. `\sqrt\pi` -> `\sqrt{\pi}`)
+                    let rest = chars.as_str();
+                    let cmd_len = rest
+                        .find(|c: char| !c.is_ascii_alphabetic())
+                        .unwrap_or(rest.len());
+                    let take = if cmd_len > 0 {
+                        cmd_len
+                    } else {
+                        rest.chars().next().map_or(0, |c| c.len_utf8())
+                    };
+                    out.push_str("\\sqrt{\\");
+                    out.push_str(&rest[..take]);
+                    out.push('}');
+                    out.push_str(&rest[take..]);
+                } else {
+                    out.push_str("\\sqrt{");
+                    out.push(first);
+                    out.push('}');
+                    out.push_str(chars.as_str());
+                }
             } else {
                 out.push_str("\\sqrt");
                 out.push_str(trimmed);
@@ -532,7 +549,8 @@ pub fn get_last_eq(latex: &str) -> &str {
     }
 }
 
-/// Fast check: returns true only if some `\frac` in `s` is NOT immediately followed by `{...}{`.
+/// Fast check: returns true only if some `\frac` in `s` (including nested ones) is NOT
+/// immediately followed by `{...}{`.
 fn has_malformed_frac(s: &str) -> bool {
     let bytes = s.as_bytes();
     let n = bytes.len();
@@ -549,7 +567,8 @@ fn has_malformed_frac(s: &str) -> bool {
         if next >= n || bytes[next] != b'{' {
             return true;
         }
-        pos = next;
+        // Advance into the numerator body so nested `\frac{\frac12}{3}` is also inspected.
+        pos = after + 1;
     }
     false
 }
@@ -659,6 +678,9 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
                 text = Cow::Owned(s);
             }
         }
+        if text.contains('\n') || text.contains('\t') {
+            text = Cow::Owned(text.replace(['\n', '\t'], " "));
+        }
         if text.contains('"') || text.contains('\'') {
             text = Cow::Owned(strip_unescaped_quotes(&text));
         }
@@ -733,9 +755,6 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
                 text = Cow::Owned(s);
             }
         }
-        if text.contains('\n') || text.contains('\t') {
-            text = Cow::Owned(text.replace(['\n', '\t'], " "));
-        }
 
         if text.contains("\\\\") {
             if !text.contains("matrix") && !text.contains("array") && !text.contains("cases") {
@@ -768,12 +787,13 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
             }
         }
 
-        // Only run units regex if the trimmed string ends with an ASCII letter or `.`
-        if text
-            .trim_end()
+        // Only run units regex if the trimmed string ends with an ASCII letter, `.`, or `"cm 2"`
+        let trimmed_end = text.trim_end();
+        if trimmed_end
             .as_bytes()
             .last()
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'.')
+            || trimmed_end.ends_with("cm 2")
         {
             for _ in 0..2 {
                 match UNITS_RE.replace(&text, "$prefix") {
@@ -808,7 +828,16 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
         }
         if text.contains("sqrt") {
             if text.contains("sqrt(") || text.contains("sqrt (") {
-                if let Cow::Owned(s) = MALFORMED_SQRT_PAREN_RE.replace_all(&text, "$1\\sqrt{$2}") {
+                if let Cow::Owned(s) =
+                    MALFORMED_SQRT_PAREN_RE.replace_all(&text, |caps: &Captures| {
+                        let arg = &caps["arg"];
+                        if caps.name("bs").is_some() {
+                            format!("\\sqrt{{{}}}", arg)
+                        } else {
+                            format!("{}\\sqrt{{{}}}", &caps["pre"], arg)
+                        }
+                    })
+                {
                     text = Cow::Owned(s);
                 }
             }

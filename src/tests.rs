@@ -103,3 +103,102 @@ fn test_rust_api_safety_and_numeric_edge_cases() {
     let expected = 2.0_f64.powi(-600);
     assert!((v - expected).abs() <= 1e-12 * expected);
 }
+
+#[test]
+fn test_astra_round3_direct_ast_and_normalizer_regressions() {
+    use crate::ast::{Expr, FuncKind};
+    use crate::config::NormalizationConfig;
+    use crate::normalizer::normalize_latex;
+    use crate::verifier::expr_eq;
+
+    let norm_cfg = NormalizationConfig::default();
+    let vcfg = VerifyConfig::default();
+
+    // Pass A #3, #4, #8, #9: normalizer regressions
+    assert_eq!(normalize_latex(r"\sqrt\pi", &norm_cfg), r"\sqrt{\pi}");
+    assert_eq!(normalize_latex("1 + sqrt(9)", &norm_cfg), r"1 +\sqrt{9}");
+    assert_eq!(normalize_latex("5 cm 2", &norm_cfg), "5");
+    assert_eq!(normalize_latex("1+\t.25", &norm_cfg), "1+ 0.25");
+
+    // Pass B #14 (Expr::Float(NaN) PartialEq vs cmp_structural consistency)
+    let nan1 = Expr::Float(f64::NAN, "NaN".into());
+    let nan2 = Expr::Float(f64::NAN, "NaN".into());
+    assert_eq!(nan1 == nan2, nan1.cmp_structural(&nan2) == std::cmp::Ordering::Equal);
+    // Verifier still rejects NaN == NaN
+    assert!(!expr_eq(&nan1, &nan2, &vcfg, 0));
+
+    // Pass B #1 (double conjugate over C vs single conjugate)
+    let x = Expr::Symbol("x".into());
+    let conj_x = Expr::Func {
+        kind: FuncKind::Conjugate,
+        args: vec![x.clone()],
+    };
+    let conj_conj_x = Expr::Func {
+        kind: FuncKind::Conjugate,
+        args: vec![conj_x.clone()],
+    };
+    assert!(expr_eq(&x, &conj_conj_x, &vcfg, 0));
+    assert!(!expr_eq(&x, &conj_x, &vcfg, 0));
+
+    // Pass B #6: d/dx cbrt(x^3) evaluated at x = 0 == 1
+    let sum_deriv = Expr::Sum {
+        var: "x".into(),
+        lower: Box::new(Expr::int(0)),
+        upper: Box::new(Expr::int(0)),
+        body: Box::new(Expr::Derivative {
+            var: "x".into(),
+            order: 1,
+            body: Box::new(Expr::Func {
+                kind: FuncKind::Cbrt,
+                args: vec![Expr::Pow(Box::new(Expr::Symbol("x".into())), Box::new(Expr::int(3)))],
+            }),
+        }),
+    };
+    assert!(expr_eq(&Expr::int(1), &sum_deriv, &vcfg, 0));
+
+    // Pass B #13: direct unsimplified Matrix vs Transpose
+    let col = Expr::Matrix {
+        rows: 2,
+        cols: 1,
+        data: vec![Expr::int(1), Expr::int(2)],
+    };
+    let row_t = Expr::Transpose(Box::new(Expr::Matrix {
+        rows: 1,
+        cols: 2,
+        data: vec![Expr::int(1), Expr::int(2)],
+    }));
+    assert!(expr_eq(&col, &row_t, &vcfg, 0));
+
+    // Pass B #11: redundant inequality in Expr::And conjunction
+    let x_gt_0 = Expr::Relation {
+        op: crate::ast::RelOp::Gt,
+        lhs: Box::new(Expr::Symbol("x".into())),
+        rhs: Box::new(Expr::int(0)),
+    };
+    let x_lt_2 = Expr::Relation {
+        op: crate::ast::RelOp::Lt,
+        lhs: Box::new(Expr::Symbol("x".into())),
+        rhs: Box::new(Expr::int(2)),
+    };
+    let x_lt_3 = Expr::Relation {
+        op: crate::ast::RelOp::Lt,
+        lhs: Box::new(Expr::Symbol("x".into())),
+        rhs: Box::new(Expr::int(3)),
+    };
+    assert!(expr_eq(
+        &Expr::And(vec![x_gt_0.clone(), x_lt_2.clone()]),
+        &Expr::And(vec![x_gt_0, x_lt_2, x_lt_3]),
+        &vcfg,
+        0
+    ));
+
+    // Pass B #16: implicit Integral { var: None } binds `x` consistently
+    let imp_int = Expr::Integral {
+        var: None,
+        lower: Some(Box::new(Expr::int(0))),
+        upper: Some(Box::new(Expr::int(1))),
+        body: Box::new(Expr::Symbol("x".into())),
+    };
+    assert!(imp_int.free_symbols().is_empty());
+    assert!(expr_eq(&Expr::Float(0.5, "0.5".into()), &imp_int, &vcfg, 0));
+}
