@@ -1,0 +1,242 @@
+"""Blocking regression tests for every P0, P1, and P2 finding from the GPT-6.3-Astra audit."""
+
+import time
+import pytest
+
+from math_verify_rs import (
+    ExprExtractionConfig,
+    LatexExtractionConfig,
+    TimeoutException,
+    math_metric,
+    parse,
+    verify,
+    verify_batch,
+)
+
+
+def L(s: str):
+    return parse(
+        f"${s}$",
+        extraction_config=[LatexExtractionConfig()],
+        fallback_mode="no_fallback",
+    )
+
+
+def V(g: str, p: str, **kwargs) -> bool:
+    return verify(L(g), L(p), **kwargs)
+
+
+# --- P0 Critical regressions ---
+
+def test_p0_01_independent_symbolic_probes():
+    assert V("x+z", "2y") is False
+    assert V("x-2y+z", "0") is False
+    assert V("x+z", "2y", strict=False) is False
+    # Genuine identities still hold
+    assert V("(x+y)^2", "x^2 + 2xy + y^2") is True
+
+
+def test_p0_02_signed_and_domain_probing():
+    assert V("|x|+1", "x+1") is False
+    assert V(r"\sqrt{x^2}+1", "x+1") is False
+    assert V(r"\sqrt{x-2}^2", "x-2") is False
+    assert V("x<0", "|x|<0") is False
+
+
+def test_p0_03_contradictory_equation_unwrapping():
+    assert V("42", "0=42") is False
+    assert V("42", "1=2=42") is False
+    # Valid constant identity & valid assignment still work
+    assert V("42", "20+22=42") is True
+    assert V("42", "x=42") is True
+
+
+def test_p0_04_proportionality_scale_invariant():
+    assert V("x=1", "10000000000x=0") is False
+    assert V("x=1", "10000000000x=10000000000") is True
+
+
+def test_p0_05_sum_prod_overflow_safe():
+    t0 = time.perf_counter()
+    assert V("0", r"\sum_{k=-1}^{\infty}1") is False
+    assert (time.perf_counter() - t0) < 0.2
+
+
+def test_p0_06_decimal_i32_min_exponent_safe():
+    t0 = time.perf_counter()
+    p = parse("1e-2147483648")
+    assert verify(L("1"), p) is False
+    assert (time.perf_counter() - t0) < 0.2
+
+
+def test_p0_07_nested_sum_work_budget():
+    t0 = time.perf_counter()
+    s = r"\sum_{k=0}^{256}" * 5 + "1"
+    assert V("0", s) is False
+    assert (time.perf_counter() - t0) < 0.5
+
+
+def test_p0_08_symbolic_matrix_power_bounded():
+    t0 = time.perf_counter()
+    m = r"\begin{pmatrix}a&b\\c&d\end{pmatrix}"
+    expr = "*".join([m] * 30)
+    _ = L(expr)
+    assert (time.perf_counter() - t0) < 0.5
+
+
+def test_p0_09_nan_and_zoo_not_erased():
+    assert V("0", "0*(1/0)") is False
+    assert V("1", "(1/0)^0") is False
+    assert V("1+1/0", "1+1/0") is False
+
+
+# --- P1 High-severity regressions ---
+
+def test_p1_01_02_03_relation_to_set_soundness():
+    assert V("x+x(x-1)(x-2)(2x+3)>0", r"(0,\infty)") is False
+    assert V("x<2x+1", r"(-1,\infty)") is True
+    assert V("|x|>0", r"(-\infty,\infty)") is False
+    assert V("|x|>0", r"(-\infty,0)\cup(0,\infty)") is True
+
+
+def test_p1_04_open_interval_not_finite_set():
+    assert V("(1,3)", r"\{1,3\}") is False
+    assert V("0<x<1", r"\{0,1\}") is False
+
+
+def test_p1_05_nonstrict_single_bijection_and_capture_avoiding():
+    assert V(r"\langle x,x\rangle", r"\langle a,b\rangle", strict=False) is False
+    assert V(r"\langle x,x\rangle", r"\langle a,a\rangle", strict=False) is True
+    assert V("k+3", r"y+\sum_{k=1}^{2}y", strict=False) is False
+
+
+def test_p1_06_strict_symbols_and_no_anagrams():
+    assert V("x_1", "X_1") is False
+    assert V(r"\Delta", r"\delta") is False
+    assert V(r"\text{abc}", "bca") is False
+    assert V(r"\text{odd}", "odd") is True
+
+
+def test_p1_07_symbol_vs_algebra_and_calculus():
+    assert V("x", "x+x-x") is True
+    assert V("x", r"\frac{d}{dx}\frac{x^2}{2}") is True
+    assert V(r"\int x\,dx", "x^2/2") is True
+    assert V(r"\int 1\,dx", "x") is True
+
+
+def test_p1_08_undefined_func_nonseparable():
+    assert V("f(x,y)+f(0,0)", "f(x,0)+f(0,y)") is False
+    assert V("f(x,y)+f(x,y)", "2f(x,y)") is True
+
+
+def test_p1_09_sum_index_i_shadows_imaginary():
+    assert V(r"\sum_{i=1}^{3}i", "6") is True
+    assert V(r"\sum_{i=1}^{3}i", "3i") is False
+
+
+def test_p1_10_percentage_consistency_and_fallback():
+    assert V(r"100\%", "1") is True
+    assert V(r"100\%", "1.0") is True
+    assert V(r"28\%", "28") is True
+    assert V(r"28\%", "28/100") is True
+    assert verify(parse("0.5%"), parse("0.5")) is False
+
+
+def test_p1_11_large_float_exact_quantization():
+    assert V("1000000000000.0", "1000000000001") is False
+    assert V("1000000000000.0", "1000000000000") is True
+
+
+def test_p1_12_definite_integral_divergent_and_step():
+    assert V(r"\int_{-1}^{1}\frac{1}{x}\,dx", "0") is False
+    assert V(r"\int_0^1\lfloor x+0.001\rfloor\,dx", "0") is False
+    # Smooth convergent integrals still pass
+    assert V(r"\int_0^1 x^2\,dx", r"\frac{1}{3}") is True
+
+
+def test_p1_13_limits_oscillatory_onesided_divergent():
+    assert V(r"\lim_{x\to 0}\cos(2\pi/x)", "1") is False
+    assert V(r"\lim_{x\to 0}\exp(1/x)", "0") is False
+    assert V(r"\lim_{x\to 0^+}\frac{1}{x}", r"\infty") is True
+    assert V(r"\lim_{x\to 0}\frac{\sin x}{x}", "1") is True
+
+
+def test_p1_14_nondiff_and_step_antideriv():
+    assert V(r"\int 2x\,dx", r"x^2+\lfloor x\rfloor") is False
+
+
+def test_p1_15_matrix_power_zero():
+    A = r"\begin{pmatrix}2&3\\4&5\end{pmatrix}"
+    I = r"\begin{pmatrix}1&0\\0&1\end{pmatrix}"
+    assert V(A + "^0", "1") is False
+    assert V(A + "^0", I) is True
+
+
+def test_p1_16_piecewise_positional_and_strict_cond():
+    a = r"\begin{cases}1&x>0\\2&x>1\end{cases}"
+    b = r"\begin{cases}2&x>1\\1&x>0\end{cases}"
+    assert V(a, b) is False
+    assert V(a, a) is True
+
+
+def test_p1_17_plain_extraction_no_numeric_prefix():
+    p1 = parse("2+3e4", extraction_config=[ExprExtractionConfig()])
+    assert verify(L("30002"), p1) is True
+    p2 = parse("1e3+2", extraction_config=[ExprExtractionConfig()])
+    assert verify(L("1002"), p2) is True
+    p3 = parse("Answer: 1+2=3")
+    assert verify(L("3"), p3) is True
+    assert verify(parse("42"), parse("42+1%")) is False
+
+
+def test_p1_18_timeouts_honored():
+    with pytest.raises(TimeoutException):
+        parse("$1$", parsing_timeout=0, raise_on_error=True)
+    with pytest.raises(TimeoutException):
+        verify(L("1"), L("1"), timeout_seconds=0, raise_on_error=True)
+    assert parse("$1$", parsing_timeout=0, raise_on_error=False) == []
+    assert verify(L("1"), L("1"), timeout_seconds=0, raise_on_error=False) is False
+
+
+# --- P2 & P3 regressions ---
+
+def test_p2_01_02_depth_and_bigint_budgets():
+    assert L("1" + "!" * 2000) == []
+    assert L("9" * 2000) == []
+    p = parse("9" * 20000, fallback_mode="no_fallback")
+    assert p == []
+
+
+def test_p2_03_05_06_numeric_edge_cases():
+    assert V("(-1)^{2147483648}", "-1") is False
+    assert V("(-1)^{2147483648}", "1") is True
+    assert V(r"\exp(1000)", r"\infty") is False
+    assert V(r"\ln(0)", r"-\infty") is False
+    assert V(r"\cbrt{-8}+i", "-2+i") is True
+
+
+def test_p2_09_10_11_lexer_and_markdown():
+    assert V("2⁴", "2") is False
+    assert V("2⁴", "16") is True
+    assert V(r"\{1,234\}", "1234") is False
+    assert V(r"\{1,234\}", r"\{1, 234\}") is True
+    assert verify(L("8"), parse("**2** 3")) is False
+    res = parse("Answer: $7$\n#### **$42$**", extraction_config=[LatexExtractionConfig()])
+    assert verify(L("42"), res) is True
+
+
+def test_p2_12_13_pybindings_and_metric():
+    assert verify(2**63, 2**63 + 1) is False
+    assert verify(2**63, 2**63) is True
+    cfg = LatexExtractionConfig()
+    assert cfg.normalization_config.basic_latex is True
+    assert verify_batch([L("1"), L("2")], [L("1"), L("3")]) == [True, False]
+    # Empty predictions must not crash math_metric
+    score, _ = math_metric()(["1"], [])
+    assert score == 0.0
+
+
+def test_p3_01_linear_unmatched_delimiters():
+    t0 = time.perf_counter()
+    _ = parse(r"\[" * 5000)
+    assert (time.perf_counter() - t0) < 0.2

@@ -113,6 +113,8 @@ pub struct BudgetConfig {
     pub max_rewrite_steps: usize,
     /// Maximum factorial argument computed exactly.
     pub max_exact_factorial: u32,
+    /// Maximum numerical evaluation work units per request (guards nested sums/integrals/derivatives).
+    pub max_eval_steps: usize,
 }
 
 impl Default for BudgetConfig {
@@ -125,7 +127,68 @@ impl Default for BudgetConfig {
             max_bigint_bits: 4_096,
             max_rewrite_steps: 2_000,
             max_exact_factorial: 1_000,
+            max_eval_steps: 50_000,
         }
+    }
+}
+
+/// Shared request-level work & deadline budget threaded through numerical evaluation & verification.
+#[derive(Debug, Clone)]
+pub struct EvalBudget {
+    pub steps_left: usize,
+    pub deadline: Option<std::time::Instant>,
+    pub timed_out: bool,
+}
+
+impl EvalBudget {
+    pub fn from_config(budget: &BudgetConfig, deadline: Option<std::time::Instant>) -> Self {
+        Self {
+            steps_left: budget.max_eval_steps,
+            deadline,
+            timed_out: false,
+        }
+    }
+
+    pub fn unlimited_steps(max_steps: usize) -> Self {
+        Self {
+            steps_left: max_steps,
+            deadline: None,
+            timed_out: false,
+        }
+    }
+
+    /// Consume one work unit; returns `false` if work budget or wall-clock deadline is exhausted.
+    #[inline]
+    pub fn tick(&mut self) -> bool {
+        if self.steps_left == 0 {
+            return false;
+        }
+        self.steps_left -= 1;
+        if (self.steps_left & 0xFF) == 0 {
+            if let Some(dl) = self.deadline {
+                if std::time::Instant::now() >= dl {
+                    self.timed_out = true;
+                    self.steps_left = 0;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub fn is_timed_out(&mut self) -> bool {
+        if self.timed_out {
+            return true;
+        }
+        if let Some(dl) = self.deadline {
+            if std::time::Instant::now() >= dl {
+                self.timed_out = true;
+                self.steps_left = 0;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -136,6 +199,7 @@ pub struct VerifyConfig {
     pub strict: bool,
     pub allow_set_relation_comp: bool,
     pub budget: BudgetConfig,
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Default for VerifyConfig {
@@ -146,6 +210,7 @@ impl Default for VerifyConfig {
             strict: true,
             allow_set_relation_comp: false,
             budget: BudgetConfig::default(),
+            deadline: None,
         }
     }
 }

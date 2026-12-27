@@ -180,11 +180,13 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                     continue;
                 }
                 b'{' => {
+                    paren_bracket_depth += 1;
                     push_tok!(Token::LSetBrace);
                     i += 2;
                     continue;
                 }
                 b'}' => {
+                    paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
                     push_tok!(Token::RSetBrace);
                     i += 2;
                     continue;
@@ -288,9 +290,21 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                                 } else {
                                                     inner
                                                 };
-                                                // If inner is purely a number, wait: `test_all.py` has `\text{13}` vs `13` -> 0 (though that had raw \t).
-                                                // Treating \text{...} as Token::Text preserves symbol identity!
-                                                push_tok!(Token::Text(cleaned.to_string()));
+                                                // If `\text{(113) }` or `\text{127}` contains a pure number, emit as Token::Number
+                                                // (fixes AIME 2024 official solutions like `\boxed{\text{(113) }}`)!
+                                                let num_candidate = cleaned.strip_prefix('-').unwrap_or(cleaned);
+                                                let is_pure_num = !num_candidate.is_empty()
+                                                    && num_candidate.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                                                    && num_candidate.bytes().filter(|&b| b == b'.').count() <= 1
+                                                    && num_candidate.bytes().any(|b| b.is_ascii_digit());
+                                                if is_pure_num {
+                                                    if cleaned.starts_with('-') {
+                                                        push_tok!(Token::Minus);
+                                                    }
+                                                    push_tok!(Token::Number(num_candidate.to_string()));
+                                                } else {
+                                                    push_tok!(Token::Text(cleaned.to_string()));
+                                                }
                                             }
                                         }
                                     }
@@ -349,8 +363,14 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                         "lvert" | "rvert" | "vert" | "mid" => push_tok!(Token::Pipe),
                         "langle" => push_tok!(Token::LAngle),
                         "rangle" => push_tok!(Token::RAngle),
-                        "lbrace" => push_tok!(Token::LSetBrace),
-                        "rbrace" => push_tok!(Token::RSetBrace),
+                        "lbrace" => {
+                            paren_bracket_depth += 1;
+                            push_tok!(Token::LSetBrace);
+                        }
+                        "rbrace" => {
+                            paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
+                            push_tok!(Token::RSetBrace);
+                        }
                         "lbrack" => push_tok!(Token::LBracket),
                         "rbrack" => push_tok!(Token::RBracket),
                         "dfrac" | "tfrac" | "cfrac" => push_tok!(Token::Cmd("frac".into())),
@@ -416,23 +436,41 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                     && (i - start <= 3 || num.len() >= 4)
                 {
                     // Thousands separator without space: `14,916` or `11,111,111,100`
-                    // Only treat as thousands if first group has 1..=3 digits (already checked via num/start)
-                    let first_group_ok = if !num.contains('_') {
-                        // Either we just started (1..=3 digits) or already consumed a thousands group
-                        true
-                    } else {
-                        false
-                    };
-                    if first_group_ok {
-                        num.push(bytes[i + 1] as char);
-                        num.push(bytes[i + 2] as char);
-                        num.push(bytes[i + 3] as char);
-                        i += 4;
-                    } else {
-                        break;
-                    }
+                    num.push(bytes[i + 1] as char);
+                    num.push(bytes[i + 2] as char);
+                    num.push(bytes[i + 3] as char);
+                    i += 4;
                 } else {
                     break;
+                }
+            }
+
+            // Optional scientific notation exponent (e.g., `1.5e-3`, `6.02e23`, `1E5`).
+            // In LaTeX mode, guard against `2e-1` (meaning `2 * E - 1`): require either
+            // plain_mode, uppercase `E`, a decimal point in mantissa, `+` sign, or `e` directly followed by digits.
+            if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let is_upper_e = bytes[i] == b'E';
+                let mut exp_pos = i + 1;
+                let mut exp_sign: Option<u8> = None;
+                if exp_pos < n && (bytes[exp_pos] == b'+' || bytes[exp_pos] == b'-') {
+                    exp_sign = Some(bytes[exp_pos]);
+                    exp_pos += 1;
+                }
+                let has_exp_digits = exp_pos < n && bytes[exp_pos].is_ascii_digit();
+                let allow_sci = plain_mode
+                    || is_upper_e
+                    || has_dot
+                    || exp_sign != Some(b'-');
+                if has_exp_digits && allow_sci {
+                    num.push(bytes[i] as char);
+                    if let Some(sgn) = exp_sign {
+                        num.push(sgn as char);
+                    }
+                    i = exp_pos;
+                    while i < n && bytes[i].is_ascii_digit() {
+                        num.push(bytes[i] as char);
+                        i += 1;
+                    }
                 }
             }
 
@@ -621,13 +659,21 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                     '⌋' => push_tok!(Token::RFloor),
                     '⌈' => push_tok!(Token::LCeil),
                     '⌉' => push_tok!(Token::RCeil),
-                    '²' => {
+                    '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹' => {
+                        let digit = match ch {
+                            '⁰' => "0",
+                            '¹' => "1",
+                            '²' => "2",
+                            '³' => "3",
+                            '⁴' => "4",
+                            '⁵' => "5",
+                            '⁶' => "6",
+                            '⁷' => "7",
+                            '⁸' => "8",
+                            _ => "9",
+                        };
                         push_tok!(Token::Caret);
-                        push_tok!(Token::Number("2".into()));
-                    }
-                    '³' => {
-                        push_tok!(Token::Caret);
-                        push_tok!(Token::Number("3".into()));
+                        push_tok!(Token::Number(digit.into()));
                     }
                     c if c.is_alphabetic() => push_tok!(Token::Ident(c.to_string())),
                     _ => {}

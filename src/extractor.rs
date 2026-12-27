@@ -14,7 +14,11 @@ use crate::simplify::simplify_basic;
 use num_bigint::BigInt;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+
+static STRING_REGEX_CACHE: Lazy<Mutex<HashMap<(Vec<String>, bool), Vec<(Regex, i32)>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 static PERCENT_SUFFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\s*(?:\\?%|[Pp]ercent|[Pp]ercentage|[Pp]ct)\b|^\s*\\?%").unwrap());
@@ -26,12 +30,13 @@ static PLAIN_FRAC_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"-?\\frac\{-?\d+(?:[.,]\d+)?\}\{-?\d+(?:[.,]\d+)?\}").unwrap());
 
 static FINAL_ANSWER_IHOPE_PREFIX_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)final answer is:?\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)final answer is:?\s*(?:\*\*)?\s*$").unwrap());
 
-static IHOPE_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^\.?\s?I hope").unwrap());
+static IHOPE_SUFFIX_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^(?:\*\*)?\.?\s?I hope").unwrap());
 
 static FINAL_ANSWER_IS_PREFIX_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)final answer.{0,100}?\s+is:?\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"(?is)final answer.{0,100}?\s+is:?\s*(?:\*\*)?\s*$").unwrap());
 
 static ANSWER_COLON_PREFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?is)answer:.{0,50}?$").unwrap());
@@ -41,19 +46,26 @@ static ANSWER_PREFIX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)answer.{0,
 // Plain expression & number regexes (guaranteed O(n) DFA)
 static EXPR_OR_NUM_RE: Lazy<Regex> = Lazy::new(|| {
     let currency = r"[\$€£¥₹₽₪₩₫฿₡₢₣₤₥₦₧₨₭₮₯₰₱₲₳₴₵₶₷₸₺₻₼₾₿]";
-    let number = concat!(
-        r"(?:",
-        r"(?P<integer1>-?[1-9]\d{0,2}(?:[ ,]\d{3})+)(?P<decimal1>\.\d+)?|",
-        r"(?P<integer2>-?\d+)(?P<decimal2>[.,]\d+)|",
-        r"(?P<decimal3>\.\d+)|",
-        r"(?P<integer3>-?\d+)",
-        r")(?P<percent>\s*(?:%|[Pp]ercent|[Pp]ercentage|[Pp]ct))?"
+    let sign = r"[+\-\u{2212}]?";
+    let number = format!(
+        concat!(
+            r"(?:",
+            r"(?P<integer0>{sign}\d+)(?P<decimal0>,\d{{4,}})|",
+            r"(?P<integer1>{sign}[1-9]\d{{0,2}}(?:[ ,]\d{{3}})+)(?P<decimal1>\.\d+)?|",
+            r"(?P<integer2>{sign}\d+)(?P<decimal2>[.,]\d+)|",
+            r"(?P<decimal3>{sign}\.\d+)|",
+            r"(?P<integer3>{sign}\d+)",
+            r")(?P<exponent>[eE][+\-]?\d+)?(?P<percent>\s*(?:%|[Pp]ercent|[Pp]ercentage|[Pp]ct))?"
+        ),
+        sign = sign
     );
-    let expr = r"(?P<expr>-?\(?-?\d[\d\.\s\+\-\*×/\^\(\)÷]*[\+\-\*×/\^\(\)÷][\d\.\s\+\-\*×/\^\(\)÷]+\)?)";
+    // Must end in a digit, `%`, or `)` so trailing markdown bold `**` (e.g. `**129**`) never matches as an expr!
+    // Allows scientific notation (`1e3+2`, `2+3e4`) and percentage terms (`42+1%`) inside expressions (P1-17).
+    let expr = r"(?P<expr>[+\-\u{2212}]?\(?[+\-\u{2212}]?(?:\d|\.\d)[\d\.\s\+\-\u{2212}\*×/\^\(\)÷eE%]*[\+\-\u{2212}\*×/\^\(\)÷][\d\.\s\+\-\u{2212}\*×/\^\(\)÷eE%]*[\d\)%])";
     let prefix = r"(?:^|[\s=])(?:\*\*)?";
     let suffix = r"(?:\*\*)?(?:[.,:\s\)\$]|$)";
     let pat = format!(
-        r"(?:(?P<expr_full>{prefix}{expr}{suffix})|(?P<num_full>{prefix}{currency}?{number}))"
+        r"(?:(?P<expr_full>{prefix}{expr}{suffix})|(?P<num_full>{prefix}{currency}?{number}(?:\*\*)?))"
     );
     Regex::new(&pat).unwrap()
 });
@@ -85,6 +97,7 @@ enum CandidateKind {
     Expr {
         integer: Option<String>,
         decimal: Option<String>,
+        exponent: Option<String>,
         expr_str: Option<String>,
         is_percent: bool,
     },
@@ -111,10 +124,18 @@ fn scan_latex_atoms(pred: &str, include_plain_frac: bool) -> Vec<RawLatexAtom> {
     let n = bytes.len();
     let mut atoms = Vec::new();
     let mut i = 0;
+    // Track exhausted closing delimiters so unmatched `\[` * n or `$$` * n stays strict O(n)! (P3-01)
+    let mut no_more_display_dollar = false;
+    let mut no_more_display_bracket = false;
 
     while i < n {
         // 1. Display dollar: $$...$$
-        if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'$' && !is_escaped(bytes, i) {
+        if !no_more_display_dollar
+            && bytes[i] == b'$'
+            && i + 1 < n
+            && bytes[i + 1] == b'$'
+            && !is_escaped(bytes, i)
+        {
             let content_start = i + 2;
             let mut j = content_start;
             let mut found = None;
@@ -141,13 +162,20 @@ fn scan_latex_atoms(pred: &str, include_plain_frac: bool) -> Vec<RawLatexAtom> {
                     i = end;
                     continue;
                 }
+            } else {
+                no_more_display_dollar = true;
             }
             i += 2;
             continue;
         }
 
         // 2. Display bracket: \[...\]
-        if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'[' && !is_escaped(bytes, i) {
+        if !no_more_display_bracket
+            && bytes[i] == b'\\'
+            && i + 1 < n
+            && bytes[i + 1] == b'['
+            && !is_escaped(bytes, i)
+        {
             let content_start = i + 2;
             let mut j = content_start;
             let mut found = None;
@@ -174,6 +202,8 @@ fn scan_latex_atoms(pred: &str, include_plain_frac: bool) -> Vec<RawLatexAtom> {
                     i = end;
                     continue;
                 }
+            } else {
+                no_more_display_bracket = true;
             }
             i += 2;
             continue;
@@ -430,6 +460,21 @@ fn anchor_priorities_for_span(
     if let Some(pm) = FINAL_ANSWER_IS_PREFIX_RE.find(prefix) {
         out.push((50, lookback_start + pm.start(), end));
     }
+    // Priority 75 (GSM8K): terminal `#### <candidate>` at end of response (supports bold `#### **$42$**`, P2-11).
+    {
+        let tail = suffix.trim();
+        let tail = tail.strip_prefix("**").unwrap_or(tail).trim();
+        let tail = tail.strip_suffix('.').unwrap_or(tail).trim();
+        if tail.is_empty() {
+            let line_start = pred[..start].rfind('\n').map_or(0, |idx| idx + 1);
+            let line_pre = pred[line_start..start].trim();
+            let line_pre = line_pre.strip_suffix("**").unwrap_or(line_pre).trim();
+            if line_pre == "####" {
+                let hash_pos = pred[line_start..start].find("####").unwrap_or(0);
+                out.push((75, line_start + hash_pos, pred.len()));
+            }
+        }
+    }
     // Priority 100: "answer:.{0,50}? <span?>"
     if let Some(pm) = ANSWER_COLON_PREFIX_RE.find(prefix) {
         out.push((100, lookback_start + pm.start(), end));
@@ -519,18 +564,51 @@ fn collect_expr_candidates(pred: &str, cfg: &ExprExtractionConfig, out: &mut Vec
         let start = m.start();
         let end = m.end();
 
-        // Reject `XDY2K` or digits preceded by digit (mimics `(?<!\d)`)
+        // Reject truncated digit prefixes or arithmetic continuations on `num_full` (P1-17):
+        // e.g. `1,234` inside `1,234,5678`, or `42` inside `42+1%` / `2` inside `2+3e4`.
+        if caps.name("num_full").is_some() {
+            if pred.as_bytes().get(end).is_some_and(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let after_ws = pred[end..].trim_start();
+            if let Some(first_op) = after_ws.chars().next() {
+                if matches!(first_op, '+' | '-' | '\u{2212}' | '*' | '/' | '^' | '×' | '÷') {
+                    let rest = after_ws[first_op.len_utf8()..].trim_start();
+                    // Reject markdown bold `**` as an arithmetic op, only skip real arithmetic continuations!
+                    let is_markdown_bold = first_op == '*' && after_ws.starts_with("**");
+                    if !is_markdown_bold
+                        && rest
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit() || c == '.' || c == '(')
+                    {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Reject markdown bold delimiters mis-matched as `**` exponentiation (`**2** 3`, P2-11)
         let expr_str = caps.name("expr").map(|x| x.as_str().to_string());
+        if let Some(ref es) = expr_str {
+            if es.contains("** ") || es.contains(" **") {
+                continue;
+            }
+        }
+
         let integer = caps
-            .name("integer1")
+            .name("integer0")
+            .or_else(|| caps.name("integer1"))
             .or_else(|| caps.name("integer2"))
             .or_else(|| caps.name("integer3"))
             .map(|x| x.as_str().to_string());
         let decimal = caps
-            .name("decimal1")
+            .name("decimal0")
+            .or_else(|| caps.name("decimal1"))
             .or_else(|| caps.name("decimal2"))
             .or_else(|| caps.name("decimal3"))
             .map(|x| x.as_str().to_string());
+        let exponent = caps.name("exponent").map(|x| x.as_str().to_string());
         let is_percent = caps.name("percent").is_some();
 
         // Check `not followed by \s*=` for answer-anchored matches
@@ -539,14 +617,17 @@ fn collect_expr_candidates(pred: &str, cfg: &ExprExtractionConfig, out: &mut Vec
         let kind = CandidateKind::Expr {
             integer,
             decimal,
+            exponent,
             expr_str,
             is_percent,
         };
 
+        let mut emitted_anchor = false;
         for (prio, astart, aend) in anchor_priorities_for_span(pred, start, end, prev_end) {
             if (prio == 100 || prio == 200) && followed_by_eq {
                 continue;
             }
+            emitted_anchor = true;
             out.push(CandidateMatch {
                 start: astart,
                 end: aend,
@@ -562,7 +643,10 @@ fn collect_expr_candidates(pred: &str, cfg: &ExprExtractionConfig, out: &mut Vec
                 kind,
             });
         }
-        prev_end = Some(end);
+        // If skipped due to `followed_by_eq` (e.g. `Answer: 1+2=3`), do NOT block `3` from receiving `Answer:`! (P1-17)
+        if !followed_by_eq || emitted_anchor {
+            prev_end = Some(end);
+        }
     }
 }
 
@@ -574,43 +658,72 @@ fn collect_string_candidates(
     if cfg.strings.is_empty() {
         return;
     }
-    let escaped: Vec<String> = cfg.strings.iter().map(|s| regex::escape(s)).collect();
-    let keys = format!("(?P<key>{})", escaped.join("|"));
+    // Sort longest-first and cache compiled regexes across batch calls (upstream PR #108, P3-03)
+    let mut sorted_strings = cfg.strings.clone();
+    sorted_strings.sort_by(|a, b| b.len().cmp(&a.len()));
+    let cache_key = (sorted_strings.clone(), cfg.try_extract_without_anchor);
 
-    let ans_prefix = r"(?:^|\s)(?:\*\*)?";
-    let ans_suffix = r"(?:\*\*)?(?:\.|,|:|\s|$)";
-    let ans_re = format!("{}{}{}", ans_prefix, keys, ans_suffix);
-    let ans_start_re = format!(r"^(?:\*\*)?{}{}", keys, ans_suffix);
+    let compiled: Vec<(Regex, i32)> = {
+        let mut guard = STRING_REGEX_CACHE.lock().unwrap();
+        if let Some(hit) = guard.get(&cache_key) {
+            hit.clone()
+        } else {
+            let escaped: Vec<String> = sorted_strings.iter().map(|s| regex::escape(s)).collect();
+            let keys = format!("(?P<key>{})", escaped.join("|"));
 
-    let patterns: Vec<(String, i32)> = {
-        let mut v = vec![
-            (format!(r"(?i:final answer is):?\s*{}\.?\s?I hope", keys), 0),
-            (format!(r"(?is:final answer.{{0,100}}?)\s+is:?\s*{}", keys), 50),
-            (format!(r"(?is:answer):.{{0,50}}?{}", ans_re), 100),
-            (format!(r"(?is:answer).{{0,50}}?{}", ans_re), 200),
-        ];
-        if cfg.try_extract_without_anchor {
-            v.push((ans_start_re, 250));
-            v.push((ans_re, 300));
+            let ans_prefix = r"(?:^|\s)(?:\*\*)?";
+            let ans_suffix = r"(?:\*\*)?(?:\.|,|:|\s|$)";
+            let word_end = r"(?:\*\*)?(?:[^a-zA-Z0-9_]|$)";
+            let ans_re = format!("{}{}{}", ans_prefix, keys, ans_suffix);
+            let ans_start_re = format!(r"^(?:\*\*)?{}{}", keys, ans_suffix);
+
+            let mut patterns: Vec<(String, i32)> = vec![
+                (
+                    format!(
+                        r"(?i:final answer is):?\s*(?:\*\*)?{}(?:\*\*)?\.?\s?I hope",
+                        keys
+                    ),
+                    0,
+                ),
+                (
+                    format!(
+                        r"(?is:final answer.{{0,100}}?)\s+is:?\s*(?:\*\*)?{}{}",
+                        keys, word_end
+                    ),
+                    50,
+                ),
+                (format!(r"(?is:answer):.{{0,50}}?{}", ans_re), 100),
+                (format!(r"(?is:answer).{{0,50}}?{}", ans_re), 200),
+            ];
+            if cfg.try_extract_without_anchor {
+                patterns.push((ans_start_re, 250));
+                patterns.push((ans_re, 300));
+            }
+            let built: Vec<(Regex, i32)> = patterns
+                .into_iter()
+                .filter_map(|(pat, prio)| Regex::new(&pat).ok().map(|re| (re, prio)))
+                .collect();
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(cache_key, built.clone());
+            built
         }
-        v
     };
 
-    for (pat, prio) in patterns {
-        if let Ok(re) = Regex::new(&pat) {
-            for caps in re.captures_iter(pred) {
-                let m = caps.get(0).unwrap();
-                if let Some(k) = caps.name("key") {
-                    out.push(CandidateMatch {
-                        start: m.start(),
-                        end: m.end(),
-                        priority: prio,
-                        kind: CandidateKind::String {
-                            extracted: k.as_str().to_string(),
-                            lowercase: cfg.lowercase,
-                        },
-                    });
-                }
+    for (re, prio) in &compiled {
+        for caps in re.captures_iter(pred) {
+            let m = caps.get(0).unwrap();
+            if let Some(k) = caps.name("key") {
+                out.push(CandidateMatch {
+                    start: m.start(),
+                    end: m.end(),
+                    priority: *prio,
+                    kind: CandidateKind::String {
+                        extracted: k.as_str().to_string(),
+                        lowercase: cfg.lowercase,
+                    },
+                });
             }
         }
     }
@@ -689,20 +802,41 @@ fn evaluate_candidate(
         CandidateKind::Expr {
             integer,
             decimal,
+            exponent,
             expr_str,
             is_percent,
             ..
         } => {
             if integer.is_some() || decimal.is_some() {
-                let mut int_part = integer
+                let raw_int = integer
                     .as_deref()
                     .unwrap_or("")
+                    .replace('\u{2212}', "-")
                     .replace([',', ' '], "");
-                let neg = int_part.starts_with('-');
-                let digits = if neg { &int_part[1..] } else { &int_part[..] };
-                let stripped = digits.trim_start_matches('0');
-                int_part = if stripped.is_empty() {
-                    if neg && decimal.is_some() {
+                let mut dec_part = decimal
+                    .as_deref()
+                    .unwrap_or("")
+                    .replace('\u{2212}', "-")
+                    .replace(',', ".");
+
+                // Extract sign from either integer or signed leading decimal (`-.25`, `+.25`, `−.5`)
+                let (neg, digits_str) = if let Some(rest) = raw_int.strip_prefix('-') {
+                    (true, rest)
+                } else if let Some(rest) = raw_int.strip_prefix('+') {
+                    (false, rest)
+                } else if raw_int.is_empty() && dec_part.starts_with('-') {
+                    dec_part = dec_part[1..].to_string();
+                    (true, "")
+                } else if raw_int.is_empty() && dec_part.starts_with('+') {
+                    dec_part = dec_part[1..].to_string();
+                    (false, "")
+                } else {
+                    (false, raw_int.as_str())
+                };
+
+                let stripped = digits_str.trim_start_matches('0');
+                let int_part = if stripped.is_empty() {
+                    if neg && (!dec_part.is_empty() || exponent.is_some()) {
                         "-0".to_string()
                     } else {
                         "0".to_string()
@@ -713,22 +847,34 @@ fn evaluate_candidate(
                     stripped.to_string()
                 };
 
-                let dec_part = decimal
-                    .as_deref()
-                    .unwrap_or("")
-                    .replace(',', ".");
-                let number_str = format!("{}{}", int_part, dec_part);
-
-                let num_expr = if dec_part.is_empty() {
-                    int_part
-                        .parse::<BigInt>()
-                        .ok()
-                        .map(Expr::Int)
+                let exp_part = exponent.as_deref().unwrap_or("");
+                let number_str = format!("{}{}{}", int_part, dec_part, exp_part);
+                // Preserve percentage marker in fallback string so `0.5%` != `0.5` via fallback! (P1-10)
+                let fallback_str = if *is_percent {
+                    format!("{}%", number_str)
                 } else {
+                    number_str.clone()
+                };
+
+                let max_int_digits = (budget.max_bigint_bits as usize / 3).max(16);
+                let num_expr = if dec_part.is_empty() && exp_part.is_empty() {
+                    if int_part.len() <= max_int_digits + 1 {
+                        int_part
+                            .parse::<BigInt>()
+                            .ok()
+                            .filter(|b| b.bits() <= budget.max_bigint_bits)
+                            .map(Expr::Int)
+                    } else {
+                        None
+                    }
+                } else if number_str.len() <= 512 {
                     number_str
                         .parse::<f64>()
                         .ok()
+                        .filter(|f| f.is_finite())
                         .map(|f| Expr::Float(f, number_str.clone()))
+                } else {
+                    None
                 };
 
                 let wrapped = num_expr.map(|e| {
@@ -739,11 +885,16 @@ fn evaluate_candidate(
                     };
                     ParsedItem::Expr(e)
                 });
-                return (wrapped, number_str);
+                return (wrapped, fallback_str);
             }
 
             if let Some(es) = expr_str {
-                let cleaned = es.replace('\n', " ").replace('^', "**").replace('×', "*").replace('÷', "/");
+                let cleaned = es
+                    .replace('\n', " ")
+                    .replace('\u{2212}', "-")
+                    .replace('^', "**")
+                    .replace('×', "*")
+                    .replace('÷', "/");
                 let parsed = parse_plain_expr(&cleaned, budget)
                     .ok()
                     .map(|e| ParsedItem::Expr(simplify_basic(e, budget)));
@@ -859,6 +1010,7 @@ pub fn extract_and_parse(
 
     let mut candidates: Vec<CandidateMatch> = Vec::new();
     let has_answer_word = has_final_answer || contains_ascii_ci(pred, b"answer");
+    let has_gsm8k_anchor = pred.contains("####");
 
     // Collect LaTeX and String targets first; only scan Expr targets lazily if needed
     let mut expr_targets: Vec<&ExprExtractionConfig> = Vec::new();
@@ -871,11 +1023,13 @@ pub fn extract_and_parse(
     }
 
     // If we have Expr targets, check whether any existing candidate can be beaten/tied by Expr
-    // (Expr has anchors at 0/50 if `final answer`, 100/200 if `answer`, and unanchored at 300).
+    // (Expr has anchors at 0/50 if `final answer`, 50 if GSM8K `####`, 100/200 if `answer`, and unanchored at 300).
     let best_expr_possible_prio = if expr_targets.is_empty() {
         i32::MAX
     } else if has_final_answer {
         0
+    } else if has_gsm8k_anchor {
+        75
     } else if has_answer_word {
         100
     } else if expr_targets.iter().any(|c| c.try_extract_without_anchor) {

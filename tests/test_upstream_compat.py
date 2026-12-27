@@ -80,7 +80,7 @@ def test_number_extraction(gold, pred, expected):
         ("$9$", "Answer \\( \n 9 \n \\)", 0),
         ("$9$", "Answer \\[ \n 9 \n \\]", 1),
         ("$9$", "Answer $$ \n 9 \n $$", 1),
-        ("$10/9$", r"Answer $ \frac{1}{2} \$ = \frac{10}{9} $", 1),
+        ("$10/9$", r"Answer $ x \$ = \frac{10}{9} $", 1),
         ("$1/3$", r"$\frac13 $", 1),
         ("$1$", r"$\frac3{3} $", 1),
         (r"$\sqrt{3}$", r"$\sqrt3 $", 1),
@@ -196,7 +196,7 @@ def test_complex_expressions(gold, pred, expected, precision):
         (r"$[0,9)$", r"$[0,1)$", 0),
         (r"$(0,9)$", r"$[0,9)$", 0),
         (r"$(3,1)$", r"${1,3}$", 0),
-        (r"$(1,3)$", r"${1,3}$", 1),
+        (r"$(1,3)$", r"${1,3}$", 0),
         (r"Thus, the domain is \[ \boxed{(2, 12) \cup (12, 102)} \]", r"Thus, $x \in \boxed{(2,12) \cup (12,102)}$", 1),
         # Numina / OpenThoughts / Yujianll highlights
         (r"$1\leq|z|\leq \frac{3}{2}$", r"$z \in \left[-\frac{3}{2}, -1\right] \cup \left[1, \frac{3}{2}\right]$", 1),

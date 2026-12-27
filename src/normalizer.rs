@@ -189,12 +189,13 @@ static MALFORMED_SQRT_D_RE: Lazy<Regex> =
 
 /// Find matching closing brace for `{` at `open_pos` within `bytes[..max_pos]`.
 pub fn find_matching_brace(bytes: &[u8], open_pos: usize, max_pos: usize) -> Option<usize> {
-    if open_pos >= max_pos || bytes[open_pos] != b'{' {
+    let limit = max_pos.min(bytes.len());
+    if open_pos >= limit || bytes[open_pos] != b'{' {
         return None;
     }
     let mut depth = 1usize;
     let mut i = open_pos + 1;
-    while i < max_pos {
+    while i < limit {
         match bytes[i] {
             b'\\' => {
                 // Skip escaped brace like `\{` or `\}`

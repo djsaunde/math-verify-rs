@@ -37,26 +37,47 @@ def fetch_hf_rows(dataset: str, config: str, split: str, max_rows: int) -> list[
             break
         for r in batch:
             row = r["row"]
-            rows.append(
-                {
-                    "dataset": dataset,
-                    "answer": str(row.get("answer", "")),
-                    "solution": str(row.get("solution", "")),
-                }
-            )
+            if dataset == "openai/gsm8k":
+                full = str(row.get("answer", ""))
+                ans = full.split("####")[-1].strip() if "####" in full else full.strip()
+                rows.append({"dataset": dataset, "answer": ans, "solution": full})
+            else:
+                rows.append(
+                    {
+                        "dataset": dataset,
+                        "answer": str(row.get("answer", "")),
+                        "solution": str(row.get("solution", "")),
+                    }
+                )
         offset += len(batch)
         if len(batch) < length:
             break
     return rows
 
 
-def load_or_fetch_pairs(cache_path: pathlib.Path, math500_n: int, omnimath_n: int) -> list[dict[str, Any]]:
+def load_or_fetch_pairs(
+    cache_path: pathlib.Path,
+    math500_n: int,
+    omnimath_n: int,
+    gsm8k_n: int,
+    aime_n: int,
+) -> list[dict[str, Any]]:
     if cache_path.exists():
         rows = [json.loads(line) for line in cache_path.read_text().splitlines() if line.strip()]
     else:
-        print(f"Fetching MATH-500 ({math500_n}) + Omni-MATH ({omnimath_n}) from HuggingFace...", file=sys.stderr)
-        rows = fetch_hf_rows("HuggingFaceH4/MATH-500", "default", "test", math500_n)
-        rows.extend(fetch_hf_rows("KbsdJames/Omni-MATH", "default", "test", omnimath_n))
+        print(
+            f"Fetching MATH-500 ({math500_n}) + GSM8K ({gsm8k_n}) + Omni-MATH ({omnimath_n}) + AIME 2024 ({aime_n}) from HuggingFace...",
+            file=sys.stderr,
+        )
+        rows = []
+        if math500_n > 0:
+            rows.extend(fetch_hf_rows("HuggingFaceH4/MATH-500", "default", "test", math500_n))
+        if gsm8k_n > 0:
+            rows.extend(fetch_hf_rows("openai/gsm8k", "main", "test", gsm8k_n))
+        if omnimath_n > 0:
+            rows.extend(fetch_hf_rows("KbsdJames/Omni-MATH", "default", "test", omnimath_n))
+        if aime_n > 0:
+            rows.extend(fetch_hf_rows("HuggingFaceH4/aime_2024", "default", "train", aime_n))
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
         print(f"Cached {len(rows)} real problems to {cache_path}", file=sys.stderr)
@@ -64,15 +85,12 @@ def load_or_fetch_pairs(cache_path: pathlib.Path, math500_n: int, omnimath_n: in
     pairs: list[dict[str, Any]] = []
     n = len(rows)
     for i, r in enumerate(rows):
-        # Wrap bare gold answer in $...$ if it has no math delimiters (standard evaluation convention)
         ans = r["answer"].strip()
         gold = ans if ("$" in ans or r"\boxed" in ans or r"\(" in ans or r"\[" in ans) else f"${ans}$"
         sol = r["solution"]
-        # Positive pair: (gold answer, full LaTeX solution)
-        pairs.append({"id": f"{r['dataset']}#{i}:pos", "kind": "pos", "gold": gold, "pred": sol})
-        # Negative pair: (gold answer, another problem's full solution)
+        pairs.append({"id": f"{r['dataset']}#{i}:pos", "dataset": r["dataset"], "kind": "pos", "gold": gold, "pred": sol})
         other = rows[(i + 7) % n]["solution"]
-        pairs.append({"id": f"{r['dataset']}#{i}:neg", "kind": "neg", "gold": gold, "pred": other})
+        pairs.append({"id": f"{r['dataset']}#{i}:neg", "dataset": r["dataset"], "kind": "neg", "gold": gold, "pred": other})
     return pairs
 
 
@@ -107,11 +125,13 @@ def main() -> None:
     ap.add_argument("--cache", type=pathlib.Path, required=True)
     ap.add_argument("--upstream-python", type=str, required=True)
     ap.add_argument("--math500", type=int, default=500)
+    ap.add_argument("--gsm8k", type=int, default=1319)
     ap.add_argument("--omnimath", type=int, default=1000)
+    ap.add_argument("--aime", type=int, default=30)
     ap.add_argument("--show-diffs", type=int, default=40)
     args = ap.parse_args()
 
-    pairs = load_or_fetch_pairs(args.cache, args.math500, args.omnimath)
+    pairs = load_or_fetch_pairs(args.cache, args.math500, args.omnimath, args.gsm8k, args.aime)
     pairs_tmp = args.cache.with_suffix(".pairs.jsonl")
     up_out = args.cache.with_suffix(".upstream.json")
     pairs_tmp.write_text("\n".join(json.dumps(p) for p in pairs) + "\n")
@@ -169,8 +189,16 @@ def main() -> None:
             rs_false_up_true.append((p, rs, up))
 
     total = len(pairs)
-    print(f"=== REAL-DATASET DIFFERENTIAL AUDIT ({total} pairs: MATH-500 + Omni-MATH) ===")
-    print(f"Agreement:         {agree}/{total} ({agree/total*100:.2f}%)")
+    print(f"=== REAL-DATASET DIFFERENTIAL AUDIT ({total} pairs) ===")
+    print(f"Overall Agreement: {agree}/{total} ({agree/total*100:.2f}%)")
+    # Per-dataset breakdown
+    datasets = sorted({p["dataset"] for p in pairs})
+    for ds in datasets:
+        ds_tot = sum(1 for p in pairs if p["dataset"] == ds)
+        ds_ag = sum(1 for p, rs, up in zip(pairs, rs_results, up_results) if p["dataset"] == ds and rs["ok"] == up["ok"])
+        ds_tf = sum(1 for p, _, _ in rs_true_up_false if p["dataset"] == ds)
+        ds_ft = sum(1 for p, _, _ in rs_false_up_true if p["dataset"] == ds)
+        print(f"  {ds:26s}: {ds_ag}/{ds_tot} ({ds_ag/ds_tot*100:.2f}%) | RS+UP-={ds_tf}, RS-UP+={ds_ft}")
     print(f"  RS=True,  UP=False: {len(rs_true_up_false)} (pos: {sum(1 for p,_,_ in rs_true_up_false if p['kind']=='pos')}, neg: {sum(1 for p,_,_ in rs_true_up_false if p['kind']=='neg')})")
     print(f"  RS=False, UP=True:  {len(rs_false_up_true)} (pos: {sum(1 for p,_,_ in rs_false_up_true if p['kind']=='pos')}, neg: {sum(1 for p,_,_ in rs_false_up_true if p['kind']=='neg')})")
     print(f"Upstream time:     {up_elapsed_s:.2f}s ({total/up_elapsed_s:.1f} pairs/s, timeouts={up_timeouts})")

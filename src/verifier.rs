@@ -1,32 +1,63 @@
 //! Tiered mathematical equivalence verifier mirroring `math_verify/grader.py` semantics
 //! with sub-millisecond deterministic budgets and zero GIL dependency.
 
-use crate::ast::{Expr, MathConst, ParsedItem, RelOp};
-use crate::config::VerifyConfig;
+use crate::ast::{Expr, FuncKind, MathConst, ParsedItem, RelOp};
+use crate::config::{EvalBudget, VerifyConfig};
 use crate::numeric::{
-    decimal_str_to_rational, eval_complex, eval_exact_rational, eval_real, eval_real_const,
-    float_rounded_eq,
+    decimal_str_to_rational, eval_complex_budgeted, eval_exact_rational, eval_real_budgeted,
+    eval_real_const_budgeted, float_rounded_eq, round_rational_to_places,
 };
-use crate::simplify::{relation_to_set, simplify_basic};
+use crate::simplify::{conditions_pairwise_disjoint, relation_to_set, simplify_basic};
 use num_complex::Complex64;
 use num_rational::BigRational;
 use std::collections::HashMap;
 
 /// Verify whether any `(g, t)` pair in `gold x target` matches under `cfg`.
 pub fn verify_items(gold: &[ParsedItem], target: &[ParsedItem], cfg: &VerifyConfig) -> bool {
+    verify_items_checked(gold, target, cfg).unwrap_or(false)
+}
+
+/// Verify with explicit timeout reporting: returns `Err(())` if `cfg.deadline` expired.
+pub fn verify_items_checked(
+    gold: &[ParsedItem],
+    target: &[ParsedItem],
+    cfg: &VerifyConfig,
+) -> Result<bool, ()> {
+    let mut eb = EvalBudget::from_config(&cfg.budget, cfg.deadline);
+    if eb.is_timed_out() {
+        return Err(());
+    }
     for g in gold {
         for t in target {
-            if compare_single_item(g, t, cfg) {
-                return true;
+            if eb.is_timed_out() {
+                return Err(());
+            }
+            if compare_single_item_budgeted(g, t, cfg, &mut eb) {
+                return Ok(true);
+            }
+            if eb.timed_out {
+                return Err(());
             }
         }
     }
-    false
+    Ok(false)
 }
 
 pub fn compare_single_item(gold: &ParsedItem, target: &ParsedItem, cfg: &VerifyConfig) -> bool {
+    let mut eb = EvalBudget::from_config(&cfg.budget, cfg.deadline);
+    compare_single_item_budgeted(gold, target, cfg, &mut eb)
+}
+
+fn compare_single_item_budgeted(
+    gold: &ParsedItem,
+    target: &ParsedItem,
+    cfg: &VerifyConfig,
+    eb: &mut EvalBudget,
+) -> bool {
     match (gold, target) {
-        (ParsedItem::Expr(g), ParsedItem::Expr(t)) => expr_eq(g, t, cfg, 0),
+        (ParsedItem::Expr(g), ParsedItem::Expr(t)) => {
+            expr_eq_inner(g, t, cfg, 0, !cfg.strict, eb)
+        }
         (ParsedItem::Str(g), ParsedItem::Str(t)) => {
             let gs = g.trim();
             let ts = t.trim();
@@ -81,16 +112,37 @@ fn is_atomic_int(expr: &Expr) -> bool {
 
 /// Core equivalence comparator mirroring `grader.py::sympy_expr_eq`.
 pub fn expr_eq(gold_in: &Expr, pred_in: &Expr, cfg: &VerifyConfig, depth: usize) -> bool {
-    if depth > cfg.budget.max_depth {
+    let mut eb = EvalBudget::from_config(&cfg.budget, cfg.deadline);
+    expr_eq_inner(gold_in, pred_in, cfg, depth, !cfg.strict && depth == 0, &mut eb)
+}
+
+fn expr_eq_inner(
+    gold_in: &Expr,
+    pred_in: &Expr,
+    cfg: &VerifyConfig,
+    depth: usize,
+    allow_rename: bool,
+    eb: &mut EvalBudget,
+) -> bool {
+    if depth > cfg.budget.max_depth || !eb.tick() {
         return false;
     }
-    let d = depth + 1;
 
+    // Fast path before cloning: reject NaN/zoo anywhere in AST, and accept identical clean trees (P0-09, P3-02)
+    if gold_in.contains_nan_or_zoo() || pred_in.contains_nan_or_zoo() {
+        return false;
+    }
+    if gold_in == pred_in {
+        return true;
+    }
+
+    let d = depth + 1;
     let mut gold = gold_in.clone();
     let mut pred = pred_in.clone();
 
-    // 1. Non-strict variable renaming (`f(x) == f(y)` when `strict=False`)
-    if !cfg.strict {
+    // 1. Non-strict variable renaming (`f(x) == f(y)` when `strict=False`).
+    // Performed ONCE at top-level so `<x, x>` vs `<a, b>` cannot invent inconsistent per-element renamings (P1-05).
+    if allow_rename {
         let g_vars: Vec<String> = gold.free_symbols().into_iter().collect();
         let p_vars: Vec<String> = pred.free_symbols().into_iter().collect();
         if !g_vars.is_empty() && g_vars.len() == p_vars.len() && g_vars != p_vars {
@@ -101,6 +153,29 @@ pub fn expr_eq(gold_in: &Expr, pred_in: &Expr, cfg: &VerifyConfig, depth: usize)
     }
 
     // 2. Assignment & equation chain unwrapping (asymmetric, matching grader.py)
+    // First, if BOTH sides are multi-step equation chains (`x = y = 1` vs `y = x = 1`),
+    // handle multi-variable chains without losing intermediate variables, while still allowing
+    // single-variable calculation chains (`z = 1 + 1 = 2` vs `z = 3 + 3 = 2`) to collapse to `z = 2`.
+    if let (Some(g_chain), Some(p_chain)) = (
+        extract_eq_chain_members(&gold),
+        extract_eq_chain_members(&pred),
+    ) {
+        let gu = dedup_elements(&g_chain, cfg, d, eb);
+        let pu = dedup_elements(&p_chain, cfg, d, eb);
+        if compare_unordered_list(&gu, &pu, cfg, d, eb) {
+            return true;
+        }
+        let g_has_sym_mid = g_chain[1..g_chain.len() - 1]
+            .iter()
+            .any(|e| !e.free_symbols().is_empty());
+        let p_has_sym_mid = p_chain[1..p_chain.len() - 1]
+            .iter()
+            .any(|e| !e.free_symbols().is_empty());
+        if g_has_sym_mid || p_has_sym_mid {
+            return false;
+        }
+    }
+
     let is_gold_assign = gold.is_assignment_relation();
     let is_pred_assign = pred.is_assignment_relation();
     let is_gold_eq = gold.is_equation();
@@ -131,9 +206,18 @@ pub fn expr_eq(gold_in: &Expr, pred_in: &Expr, cfg: &VerifyConfig, depth: usize)
         }
     }
 
+    // Unwrap predicted equation to its RHS when gold is not an equation,
+    // EXCEPT reject contradictory pure-constant equations like `0 = 42` or `1 = 2 = 42`! (P0-03)
     if is_pred_eq && !is_gold_eq {
-        if let Some((_, rhs, _)) = relation_lhs_rhs(take_last_relation(&pred)) {
-            pred = rhs.clone();
+        let can_unwrap = if is_pred_assign {
+            true
+        } else {
+            equation_is_consistent(&pred, cfg, d, eb)
+        };
+        if can_unwrap {
+            if let Some((_, rhs, _)) = relation_lhs_rhs(take_last_relation(&pred)) {
+                pred = rhs.clone();
+            }
         }
     } else if is_gold_assign && !is_pred_eq {
         if let Some((_, rhs, _)) = relation_lhs_rhs(take_last_relation(&gold)) {
@@ -153,46 +237,154 @@ pub fn expr_eq(gold_in: &Expr, pred_in: &Expr, cfg: &VerifyConfig, depth: usize)
         }
     }
 
-    // 4. Reject NaN / ComplexInfinity (`zoo`, e.g. `12:00` -> falls back to string match)
+    // 4. Reject NaN / ComplexInfinity anywhere in the rewritten AST
     if gold.contains_nan_or_zoo() || pred.contains_nan_or_zoo() {
         return false;
     }
 
-    // 5. Fast structural equality
+    // 5. Fast structural equality after rewrites
     if gold == pred {
         return true;
     }
 
     // 6. Relations
     if gold.is_relation() && pred.is_relation() {
-        return compare_relations(&gold, &pred, cfg, d);
+        return compare_relations(&gold, &pred, cfg, d, eb);
     }
 
     // 7. Sets, Intervals, Tuples
     if gold.is_set_or_tuple() || pred.is_set_or_tuple() {
-        return compare_sets_and_tuples(&gold, &pred, cfg, d);
+        return compare_sets_and_tuples(&gold, &pred, cfg, d, eb);
     }
 
-    // 8. Symbols (`\text{odd}` vs `o*d*d`, `e` vs `E`, `Even` vs `even`)
-    if matches!(gold, Expr::Symbol(_)) || matches!(pred, Expr::Symbol(_)) {
-        return compare_symbols(&gold, &pred);
-    }
-
-    // 9. Matrices & Piecewise
+    // 8. Matrices & Piecewise
     if matches!(gold, Expr::Matrix { .. }) || matches!(pred, Expr::Matrix { .. }) {
-        return compare_matrices(&gold, &pred, cfg, d);
+        return compare_matrices(&gold, &pred, cfg, d, eb);
     }
     if matches!(gold, Expr::Piecewise(_)) || matches!(pred, Expr::Piecewise(_)) {
-        return compare_piecewise(&gold, &pred, cfg, d);
+        return compare_piecewise(&gold, &pred, cfg, d, eb);
     }
 
-    // 9b. Indefinite integral equivalence: `\int f(x) dx == F(x) (+ C)` iff `d/dx F(x) == f(x)`!
-    if let Some(ok) = compare_indefinite_integral(&gold, &pred, cfg, d) {
+    // 9. Indefinite integral equivalence (`\int f(x) dx == F(x) (+ C)` iff `d/dx F(x) == f(x)`).
+    // Must run BEFORE symbol matching so `\int x dx == x^2/2` and `\int 1 dx == x` work! (P1-07)
+    if let Some(ok) = compare_indefinite_integral(&gold, &pred, cfg, d, eb) {
         return ok;
     }
 
-    // 10. Percentage / numeric / exact / multi-point probing equivalence
-    compare_numeric_or_algebraic(&gold, &pred, cfg, d)
+    // 10. Symbols (`\text{odd}` vs `o*d*d`, `e` vs `E`, `Even` vs `even`).
+    // If one side is a compound expression (`x` vs `x+x-x` or `d/dx(x^2/2)`), fall through
+    // to algebraic/numeric comparison instead of returning false early! (P1-07)
+    if matches!(gold, Expr::Symbol(_)) || matches!(pred, Expr::Symbol(_)) {
+        if compare_symbols(&gold, &pred) {
+            return true;
+        }
+        if matches!(gold, Expr::Symbol(_)) && matches!(pred, Expr::Symbol(_)) {
+            return false;
+        }
+    }
+
+    // 11. Percentage / numeric / exact / multi-point probing equivalence
+    compare_numeric_or_algebraic(&gold, &pred, cfg, d, eb)
+}
+
+/// Check that a non-assignment constant equation is NOT a proven contradiction (`0 = 42`, `1 = 2 = 42`).
+/// When both LHS and RHS evaluate to concrete finite values (or exact rationals) and disagree, return `false`.
+/// When LHS cannot be evaluated within budget (e.g. `2013^{2014}` or `\sum_{n=1}^{2001} n^3`), do NOT
+/// falsely treat an inconclusive step as a contradiction.
+fn equation_is_consistent(expr: &Expr, cfg: &VerifyConfig, d: usize, eb: &mut EvalBudget) -> bool {
+    match expr {
+        Expr::Relation {
+            op: RelOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            if !lhs.free_symbols().is_empty() {
+                return true;
+            }
+            if expr_eq_inner(lhs, rhs, cfg, d, false, eb) {
+                return true;
+            }
+            // Reject if both sides concretely evaluate (exact rational or finite real) and disagree!
+            if eval_exact_rational(lhs, &cfg.budget, 0).is_some()
+                && eval_exact_rational(rhs, &cfg.budget, 0).is_some()
+            {
+                return false;
+            }
+            if eval_real_const_budgeted(lhs, cfg.budget.max_depth, eb).is_some()
+                && eval_real_const_budgeted(rhs, cfg.budget.max_depth, eb).is_some()
+            {
+                return false;
+            }
+            // Inconclusive LHS/RHS (e.g. huge symbolic sum or >10^308 power): allow unwrapping
+            true
+        }
+        Expr::And(items) => items.iter().all(|it| equation_is_consistent(it, cfg, d, eb)),
+        _ => false,
+    }
+}
+
+fn is_case_sensitive_greek(s: &str) -> bool {
+    matches!(
+        s,
+        "Gamma"
+            | "gamma"
+            | "Delta"
+            | "delta"
+            | "Theta"
+            | "theta"
+            | "Lambda"
+            | "lambda"
+            | "Xi"
+            | "xi"
+            | "Pi"
+            | "pi"
+            | "Sigma"
+            | "sigma"
+            | "Upsilon"
+            | "upsilon"
+            | "Phi"
+            | "phi"
+            | "Psi"
+            | "psi"
+            | "Omega"
+            | "omega"
+    )
+}
+
+fn is_known_text_word(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "odd"
+            | "even"
+            | "yes"
+            | "no"
+            | "true"
+            | "false"
+            | "none"
+            | "all"
+            | "both"
+            | "neither"
+            | "never"
+            | "always"
+            | "sometimes"
+            | "infinite"
+            | "infinity"
+            | "undefined"
+            | "diverges"
+            | "converges"
+            | "linear"
+            | "quadratic"
+            | "constant"
+            | "positive"
+            | "negative"
+            | "zero"
+            | "prime"
+            | "composite"
+            | "real"
+            | "imaginary"
+            | "rational"
+            | "irrational"
+    )
 }
 
 fn compare_symbols(gold: &Expr, pred: &Expr) -> bool {
@@ -208,80 +400,107 @@ fn compare_symbols(gold: &Expr, pred: &Expr) -> bool {
         return true;
     }
 
-    // Handle Symbol vs Mul of single-letter symbols (`\text{odd}` vs `o * d * d`)
+    // Handle known English text word `\text{odd}` vs bare `odd` (parsed as `o*d*d`),
+    // without falsely equating arbitrary anagrams like `\text{abc}` == `bca`! (P1-06)
     if let (Expr::Symbol(s), Expr::Mul(factors)) | (Expr::Mul(factors), Expr::Symbol(s)) =
         (gold, pred)
     {
-        let mut concat = String::new();
-        let mut all_sym = true;
-        for f in factors {
-            match f {
-                Expr::Symbol(ch) => concat.push_str(ch),
-                Expr::Const(MathConst::E) => concat.push('e'),
-                Expr::Const(MathConst::I) => concat.push('i'),
-                _ => {
-                    all_sym = false;
-                    break;
+        if is_known_text_word(s) {
+            let mut concat = String::new();
+            let mut all_sym = true;
+            for f in factors {
+                match f {
+                    Expr::Symbol(ch) if ch.len() == 1 => concat.push_str(ch),
+                    Expr::Const(MathConst::E) => concat.push('e'),
+                    Expr::Const(MathConst::I) => concat.push('i'),
+                    _ => {
+                        all_sym = false;
+                        break;
+                    }
                 }
             }
-        }
-        if all_sym {
-            // Note: Mul was sorted alphabetically in simplify_basic! Compare sorted chars as well as raw.
-            let mut a: Vec<char> = s.to_lowercase().chars().collect();
-            let mut b: Vec<char> = concat.to_lowercase().chars().collect();
-            a.sort_unstable();
-            b.sort_unstable();
-            return a == b;
+            if all_sym {
+                let mut a: Vec<char> = s.to_lowercase().chars().collect();
+                let mut b: Vec<char> = concat.to_lowercase().chars().collect();
+                a.sort_unstable();
+                b.sort_unstable();
+                return a == b;
+            }
         }
     }
 
     if let (Expr::Symbol(g), Expr::Symbol(p)) = (gold, pred) {
-        let g_norm = if g.len() > 1 {
-            g.to_lowercase()
-        } else {
-            g.clone()
-        };
-        let p_norm = if p.len() > 1 {
-            p.to_lowercase()
-        } else {
-            p.clone()
-        };
-        return g_norm == p_norm;
+        if g == p {
+            return true;
+        }
+        // Only case-fold pure ASCII English words (not `x_1`/`X_1` and not Greek `\Delta`/`\delta`! P1-06)
+        let g_word = g.len() > 1
+            && g.chars().all(|c| c.is_ascii_alphabetic())
+            && !is_case_sensitive_greek(g);
+        let p_word = p.len() > 1
+            && p.chars().all(|c| c.is_ascii_alphabetic())
+            && !is_case_sensitive_greek(p);
+        if g_word && p_word {
+            return g.eq_ignore_ascii_case(p);
+        }
     }
 
     false
 }
 
-fn compare_piecewise(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> bool {
+/// Compare Piecewise functions positionally unless branch conditions are proven pairwise disjoint (P1-16).
+fn compare_piecewise(
+    gold: &Expr,
+    pred: &Expr,
+    cfg: &VerifyConfig,
+    d: usize,
+    eb: &mut EvalBudget,
+) -> bool {
     let (Expr::Piecewise(gb), Expr::Piecewise(pb)) = (gold, pred) else {
         return false;
     };
     if gb.len() != pb.len() {
         return false;
     }
-    let mut used = vec![false; pb.len()];
-    for (gv, gc) in gb {
-        let mut matched = false;
-        for (j, (pv, pc)) in pb.iter().enumerate() {
-            if used[j] {
-                continue;
+    let g_conds: Vec<Option<&Expr>> = gb.iter().map(|(_, c)| c.as_ref()).collect();
+    let p_conds: Vec<Option<&Expr>> = pb.iter().map(|(_, c)| c.as_ref()).collect();
+    if conditions_pairwise_disjoint(&g_conds, &cfg.budget)
+        && conditions_pairwise_disjoint(&p_conds, &cfg.budget)
+    {
+        let mut used = vec![false; pb.len()];
+        for (gv, gc) in gb {
+            let mut matched = false;
+            for (j, (pv, pc)) in pb.iter().enumerate() {
+                if used[j] {
+                    continue;
+                }
+                let cond_ok = match (gc, pc) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => expr_eq_inner(a, b, cfg, d, false, eb),
+                    _ => false,
+                };
+                if cond_ok && expr_eq_inner(gv, pv, cfg, d, false, eb) {
+                    used[j] = true;
+                    matched = true;
+                    break;
+                }
             }
-            let cond_ok = match (gc, pc) {
-                (None, None) => true,
-                (Some(a), Some(b)) => expr_eq(a, b, cfg, d),
-                _ => false,
-            };
-            if cond_ok && expr_eq(gv, pv, cfg, d) {
-                used[j] = true;
-                matched = true;
-                break;
+            if !matched {
+                return false;
             }
         }
-        if !matched {
-            return false;
-        }
+        return true;
     }
-    true
+
+    // Overlapping or unproven-disjoint branches: strict first-match positional comparison!
+    gb.iter().zip(pb.iter()).all(|((gv, gc), (pv, pc))| {
+        let cond_ok = match (gc, pc) {
+            (None, None) => true,
+            (Some(a), Some(b)) => expr_eq_inner(a, b, cfg, d, false, eb),
+            _ => false,
+        };
+        cond_ok && expr_eq_inner(gv, pv, cfg, d, false, eb)
+    })
 }
 
 /// Check equivalence when one side is an indefinite integral `\int f(x) dx` and the other is an
@@ -291,8 +510,9 @@ fn compare_indefinite_integral(
     pred: &Expr,
     cfg: &VerifyConfig,
     d: usize,
+    eb: &mut EvalBudget,
 ) -> Option<bool> {
-    let check_pair = |integ: &Expr, antideriv: &Expr| -> Option<bool> {
+    let check_pair = |integ: &Expr, antideriv: &Expr, eb: &mut EvalBudget| -> Option<bool> {
         let Expr::Integral {
             var,
             lower: None,
@@ -302,6 +522,10 @@ fn compare_indefinite_integral(
         else {
             return None;
         };
+        // Reject discontinuous step functions like `x^2 + floor(x)` as antiderivatives (P1-14)
+        if antideriv.contains_discontinuous_step() {
+            return Some(false);
+        }
         let vname = var.clone().or_else(|| {
             let f = body.free_symbols();
             if f.len() == 1 {
@@ -317,7 +541,7 @@ fn compare_indefinite_integral(
             order: 1,
             body: Box::new(antideriv.clone()),
         };
-        Some(expr_eq(body, &deriv, cfg, d))
+        Some(expr_eq_inner(body, &deriv, cfg, d, false, eb))
     };
 
     if let (
@@ -336,19 +560,25 @@ fn compare_indefinite_integral(
     ) = (gold, pred)
     {
         if v1 == v2 {
-            return Some(expr_eq(b1, b2, cfg, d));
+            return Some(expr_eq_inner(b1, b2, cfg, d, false, eb));
         }
     }
-    if let Some(res) = check_pair(gold, pred) {
+    if let Some(res) = check_pair(gold, pred, eb) {
         return Some(res);
     }
-    if let Some(res) = check_pair(pred, gold) {
+    if let Some(res) = check_pair(pred, gold, eb) {
         return Some(res);
     }
     None
 }
 
-fn compare_matrices(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> bool {
+fn compare_matrices(
+    gold: &Expr,
+    pred: &Expr,
+    cfg: &VerifyConfig,
+    d: usize,
+    eb: &mut EvalBudget,
+) -> bool {
     match (gold, pred) {
         (
             Expr::Matrix {
@@ -367,21 +597,135 @@ fn compare_matrices(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> b
             }
             d1.iter()
                 .zip(d2.iter())
-                .all(|(a, b)| expr_eq(a, b, cfg, d))
+                .all(|(a, b)| expr_eq_inner(a, b, cfg, d, false, eb))
         }
         _ => false,
     }
 }
 
-fn compare_relations(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> bool {
+fn extract_eq_chain_members(expr: &Expr) -> Option<Vec<Expr>> {
+    let Expr::And(items) = expr else {
+        return None;
+    };
+    if items.len() < 2 {
+        return None;
+    }
+    let mut members = Vec::with_capacity(items.len() + 1);
+    for (idx, item) in items.iter().enumerate() {
+        let Expr::Relation {
+            op: RelOp::Eq,
+            lhs,
+            rhs,
+        } = item
+        else {
+            return None;
+        };
+        if idx == 0 {
+            members.push((**lhs).clone());
+        }
+        members.push((**rhs).clone());
+    }
+    Some(members)
+}
+
+/// Expand `|e| < c`, `|e| <= c`, `c > |e|`, `c >= |e|` into chained `And([-c < e, e < c])` (upstream PR #99).
+fn expand_abs_inequality(expr: &Expr, budget: &crate::config::BudgetConfig) -> Option<Expr> {
+    let Expr::Relation { op, lhs, rhs } = expr else {
+        return None;
+    };
+    let (inner, bound, norm_op) = match (op, lhs.as_ref(), rhs.as_ref()) {
+        (
+            RelOp::Lt | RelOp::Le,
+            Expr::Func {
+                kind: FuncKind::Abs,
+                args,
+            },
+            b,
+        ) if args.len() == 1 => (&args[0], b, *op),
+        (
+            RelOp::Gt | RelOp::Ge,
+            b,
+            Expr::Func {
+                kind: FuncKind::Abs,
+                args,
+            },
+        ) if args.len() == 1 => (&args[0], b, op.flip()),
+        _ => return None,
+    };
+    let neg_bound = simplify_basic(Expr::Neg(Box::new(bound.clone())), budget);
+    Some(Expr::And(vec![
+        Expr::Relation {
+            op: norm_op,
+            lhs: Box::new(neg_bound),
+            rhs: Box::new(inner.clone()),
+        },
+        Expr::Relation {
+            op: norm_op,
+            lhs: Box::new(inner.clone()),
+            rhs: Box::new(bound.clone()),
+        },
+    ]))
+}
+
+fn compare_relations(
+    gold: &Expr,
+    pred: &Expr,
+    cfg: &VerifyConfig,
+    d: usize,
+    eb: &mut EvalBudget,
+) -> bool {
     if let (Expr::And(gv), Expr::And(pv)) = (gold, pred) {
         if gv.len() != pv.len() {
             return false;
         }
-        return gv
-            .iter()
-            .zip(pv.iter())
-            .all(|(g, p)| compare_relations(g, p, cfg, d));
+        // Order-independent 1-to-1 matching (`1 < x < 3` vs `3 > x > 1`, upstream PR #97)
+        let mut used = vec![false; pv.len()];
+        for g in gv {
+            let mut matched = false;
+            for (j, p) in pv.iter().enumerate() {
+                if !used[j] && compare_relations(g, p, cfg, d, eb) {
+                    used[j] = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Handle `|e| < c` vs `-c < e < c` (and flipped `c > |e|`, upstream PR #99)
+    if matches!(gold, Expr::And(_)) && matches!(pred, Expr::Relation { .. }) {
+        if let Some(expanded) = expand_abs_inequality(pred, &cfg.budget) {
+            if compare_relations(gold, &expanded, cfg, d, eb) {
+                return true;
+            }
+        }
+    }
+    if matches!(pred, Expr::And(_)) && matches!(gold, Expr::Relation { .. }) {
+        if let Some(expanded) = expand_abs_inequality(gold, &cfg.budget) {
+            if compare_relations(&expanded, pred, cfg, d, eb) {
+                return true;
+            }
+        }
+    }
+
+    // Univariate relation-to-set fallback when both sides share the exact same single variable
+    if matches!(gold, Expr::And(_)) || matches!(pred, Expr::And(_)) {
+        let g_vars = gold.free_symbols();
+        if g_vars.len() == 1 && g_vars == pred.free_symbols() {
+            if let (Some(gs), Some(ps)) = (
+                relation_to_set(gold, &cfg.budget),
+                relation_to_set(pred, &cfg.budget),
+            ) {
+                if compare_sets_and_tuples(&gs, &ps, cfg, d, eb) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     let (Some((gl, gr, gop)), Some((pl, pr, pop))) =
@@ -391,10 +735,16 @@ fn compare_relations(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> 
     };
 
     // Direct match on both sides (fast path for `f(y) = y`, `F_n = \sum...`)
-    if gop == pop && expr_eq(gl, pl, cfg, d) && expr_eq(gr, pr, cfg, d) {
+    if gop == pop
+        && expr_eq_inner(gl, pl, cfg, d, false, eb)
+        && expr_eq_inner(gr, pr, cfg, d, false, eb)
+    {
         return true;
     }
-    if gop.flip() == pop && expr_eq(gl, pr, cfg, d) && expr_eq(gr, pl, cfg, d) {
+    if gop.flip() == pop
+        && expr_eq_inner(gl, pr, cfg, d, false, eb)
+        && expr_eq_inner(gr, pl, cfg, d, false, eb)
+    {
         return true;
     }
 
@@ -409,36 +759,34 @@ fn compare_relations(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> 
     );
 
     if gop == pop {
-        if expr_eq(&g_diff, &p_diff, cfg, d) {
+        if expr_eq_inner(&g_diff, &p_diff, cfg, d, false, eb) {
             return true;
         }
-        // Check proportional equivalence: `g_diff = k * p_diff`
-        // For Eq/Ne: any non-zero real constant `k`; for inequalities: strictly positive `k > 0`.
         let require_positive = !matches!(gop, RelOp::Eq | RelOp::Ne);
-        if are_proportional(&g_diff, &p_diff, require_positive, cfg) {
+        if are_proportional(&g_diff, &p_diff, require_positive, cfg, eb) {
             return true;
         }
     }
 
     if gop.flip() == pop {
         let neg_p_diff = simplify_basic(Expr::Neg(Box::new(p_diff.clone())), &cfg.budget);
-        if expr_eq(&g_diff, &neg_p_diff, cfg, d) {
+        if expr_eq_inner(&g_diff, &neg_p_diff, cfg, d, false, eb) {
             return true;
         }
         let require_positive = !matches!(gop, RelOp::Eq | RelOp::Ne);
-        if are_proportional(&g_diff, &neg_p_diff, require_positive, cfg) {
+        if are_proportional(&g_diff, &neg_p_diff, require_positive, cfg, eb) {
             return true;
         }
     }
 
     // For two equations `gl = gr` and `pl = pr`, check univariate relation_to_set equivalence
-    // ONLY when both equations reference the same variable(s) (prevents `n = 4` matching `k = 4` under strict=True!).
+    // ONLY when both equations reference the same variable(s).
     if gop == RelOp::Eq && pop == RelOp::Eq && gold.free_symbols() == pred.free_symbols() {
         if let (Some(gs), Some(ps)) = (
             relation_to_set(gold, &cfg.budget),
             relation_to_set(pred, &cfg.budget),
         ) {
-            if compare_sets_and_tuples(&gs, &ps, cfg, d) {
+            if compare_sets_and_tuples(&gs, &ps, cfg, d, eb) {
                 return true;
             }
         }
@@ -447,15 +795,61 @@ fn compare_relations(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> 
     false
 }
 
+/// Deterministic SplitMix64 mixing so every `(sample, var)` pair gets an algebraically independent
+/// pseudorandom value in `[0, 1)` (eliminates affine dependencies like `x + z == 2y`, P0-01).
+#[inline]
+fn splitmix64_unit(mut x: u64) -> f64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Top 53 bits -> uniform in [0, 1)
+    ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+#[inline]
+fn sample_independent_real(sample_idx: usize, var_idx: usize, signed: bool) -> f64 {
+    let seed = ((sample_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03))
+        ^ ((var_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+        ^ 0x243F_6A88_85A3_08D3;
+    let u = splitmix64_unit(seed);
+    let mag = 0.35 + 4.15 * u; // in [0.35, 4.50), safely away from 0 and 1
+    if signed {
+        let sign_seed = seed.wrapping_add(0x517C_C1B7_2722_0A95);
+        // Guarantee mix of positive and negative probes: first 6 positive, next 6 mixed/negative
+        if sample_idx < 6 {
+            mag
+        } else if sample_idx < 10 {
+            -mag
+        } else if splitmix64_unit(sign_seed) < 0.5 {
+            -mag
+        } else {
+            mag
+        }
+    } else {
+        mag
+    }
+}
+
 /// Test whether `a(x) == k * b(x)` for a constant scalar `k != 0` (and `k > 0` if `require_positive`)
-/// across multiple deterministic probe points.
-fn are_proportional(a: &Expr, b: &Expr, require_positive: bool, cfg: &VerifyConfig) -> bool {
+/// across independent positive and negative probe points with scale-invariant relative tolerance (P0-01, P0-02, P0-04).
+fn are_proportional(
+    a: &Expr,
+    b: &Expr,
+    require_positive: bool,
+    cfg: &VerifyConfig,
+    eb: &mut EvalBudget,
+) -> bool {
     let mut vars = a.free_symbols();
     vars.extend(b.free_symbols());
     let var_list: Vec<String> = vars.into_iter().collect();
 
     if var_list.is_empty() {
-        let (Some(va), Some(vb)) = (eval_real_const(a), eval_real_const(b)) else {
+        let (Some(va), Some(vb)) = (
+            eval_real_const_budgeted(a, cfg.budget.max_depth, eb),
+            eval_real_const_budgeted(b, cfg.budget.max_depth, eb),
+        ) else {
             return false;
         };
         if va.abs() < 1e-12 && vb.abs() < 1e-12 {
@@ -470,47 +864,62 @@ fn are_proportional(a: &Expr, b: &Expr, require_positive: bool, cfg: &VerifyConf
 
     let mut ratio: Option<f64> = None;
     let mut valid = 0usize;
+    let mut domain_mismatch = 0usize;
 
-    for sample_idx in 0..8usize {
+    for sample_idx in 0..12usize {
+        if !eb.tick() {
+            return false;
+        }
         let mut env = HashMap::with_capacity(var_list.len());
         for (v_idx, vname) in var_list.iter().enumerate() {
-            // Deterministic irrational-like real test points
-            let val = 0.6180339887 * ((sample_idx + 1) as f64)
-                + 1.4142135623 * ((v_idx + 1) as f64)
-                + 0.13 * (((sample_idx * 7 + v_idx * 13) % 11) as f64);
-            env.insert(vname.clone(), val);
+            env.insert(vname.clone(), sample_independent_real(sample_idx, v_idx, true));
         }
-        let (Some(va), Some(vb)) = (
-            eval_real(a, &env, 0, cfg.budget.max_depth),
-            eval_real(b, &env, 0, cfg.budget.max_depth),
-        ) else {
-            continue;
-        };
-        if va.abs() < 1e-12 && vb.abs() < 1e-12 {
-            continue;
-        }
-        if vb.abs() < 1e-12 {
-            return false;
-        }
-        let k = va / vb;
-        if !k.is_finite() || k.abs() < 1e-12 || (require_positive && k <= 0.0) {
-            return false;
-        }
-        match ratio {
-            None => ratio = Some(k),
-            Some(prev) => {
-                if (k - prev).abs() > 1e-8 * prev.abs().max(1.0) {
+        match (
+            eval_real_budgeted(a, &env, 0, cfg.budget.max_depth, eb),
+            eval_real_budgeted(b, &env, 0, cfg.budget.max_depth, eb),
+        ) {
+            (Some(va), Some(vb)) => {
+                if va.abs() < 1e-12 && vb.abs() < 1e-12 {
+                    continue;
+                }
+                if vb.abs() < 1e-12 {
+                    return false;
+                }
+                let k = va / vb;
+                if !k.is_finite() || k == 0.0 || (require_positive && k <= 0.0) {
+                    return false;
+                }
+                match ratio {
+                    None => ratio = Some(k),
+                    Some(prev) => {
+                        // Scale-invariant relative tolerance (fixes P0-04: `x = 1` vs `1e10*x = 0`!)
+                        if (k - prev).abs() > 1e-8 * prev.abs().max(k.abs()) {
+                            return false;
+                        }
+                    }
+                }
+                valid += 1;
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                domain_mismatch += 1;
+                if domain_mismatch >= 2 {
                     return false;
                 }
             }
+            (None, None) => {}
         }
-        valid += 1;
     }
 
-    valid >= 3
+    valid >= 4 && domain_mismatch == 0
 }
 
-fn compare_sets_and_tuples(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> bool {
+fn compare_sets_and_tuples(
+    gold: &Expr,
+    pred: &Expr,
+    cfg: &VerifyConfig,
+    d: usize,
+    eb: &mut EvalBudget,
+) -> bool {
     // Wrap non-set/non-tuple into singleton FiniteSet (matching grader.py::sympy_compare_sets)
     let a_set = if gold.is_set_or_tuple() {
         gold.clone()
@@ -543,20 +952,25 @@ fn compare_sets_and_tuples(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usiz
                 left_open: lo2,
                 right_open: ro2,
             },
-        ) => lo1 == lo2 && ro1 == ro2 && expr_eq(s1, s2, cfg, d) && expr_eq(e1, e2, cfg, d),
+        ) => {
+            lo1 == lo2
+                && ro1 == ro2
+                && expr_eq_inner(s1, s2, cfg, d, false, eb)
+                && expr_eq_inner(e1, e2, cfg, d, false, eb)
+        }
 
         (Expr::Union(u1), Expr::Union(u2)) => {
             let flat1 = flatten_union(u1);
             let flat2 = flatten_union(u2);
-            compare_unordered_list(&flat1, &flat2, cfg, d)
+            compare_unordered_list(&flat1, &flat2, cfg, d, eb)
         }
 
         (Expr::Intersection(i1), Expr::Intersection(i2)) => {
-            compare_unordered_list(i1, i2, cfg, d)
+            compare_unordered_list(i1, i2, cfg, d, eb)
         }
 
         (Expr::SetDiff(a1, b1), Expr::SetDiff(a2, b2)) => {
-            expr_eq(a1, a2, cfg, d) && expr_eq(b1, b2, cfg, d)
+            expr_eq_inner(a1, a2, cfg, d, false, eb) && expr_eq_inner(b1, b2, cfg, d, false, eb)
         }
 
         // Tuple vs Tuple: strict positional order
@@ -565,14 +979,14 @@ fn compare_sets_and_tuples(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usiz
                 && t1
                     .iter()
                     .zip(t2.iter())
-                    .all(|(x, y)| expr_eq(x, y, cfg, d))
+                    .all(|(x, y)| expr_eq_inner(x, y, cfg, d, false, eb))
         }
 
         // FiniteSet vs FiniteSet: order-independent matching (with deduplication & assignment unwrapping!)
         (Expr::FiniteSet(s1), Expr::FiniteSet(s2)) => {
-            let u1 = dedup_elements(s1, cfg, d);
-            let u2 = dedup_elements(s2, cfg, d);
-            if compare_unordered_list(&u1, &u2, cfg, d) {
+            let u1 = dedup_elements(s1, cfg, d, eb);
+            let u2 = dedup_elements(s2, cfg, d, eb);
+            if compare_unordered_list(&u1, &u2, cfg, d, eb) {
                 return true;
             }
             // Handle `AB=4, CD=5` vs `4, 5` or `a=4, -8, -10` vs `-10, -8, 4`
@@ -580,7 +994,7 @@ fn compare_sets_and_tuples(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usiz
             let unwrapped2: Vec<Expr> = u2.iter().map(unwrap_eq_elem).collect();
             let both_all_assign = u1.iter().all(|e| e.is_assignment_relation())
                 && u2.iter().all(|e| e.is_assignment_relation());
-            if !both_all_assign && compare_unordered_list(&unwrapped1, &unwrapped2, cfg, d) {
+            if !both_all_assign && compare_unordered_list(&unwrapped1, &unwrapped2, cfg, d, eb) {
                 return true;
             }
             false
@@ -592,26 +1006,19 @@ fn compare_sets_and_tuples(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usiz
                 && t1
                     .iter()
                     .zip(s2.iter())
-                    .all(|(x, y)| expr_eq(x, y, cfg, d))
+                    .all(|(x, y)| expr_eq_inner(x, y, cfg, d, false, eb))
         }
 
         (Expr::FiniteSet(s1), Expr::Tuple(t2)) => {
-            if !cfg.strict {
-                return s1.len() == t2.len()
-                    && s1
-                        .iter()
-                        .zip(t2.iter())
-                        .all(|(x, y)| expr_eq(x, y, cfg, d));
-            }
-            // Also matches `grader.py` where FiniteSet sorted vs Tuple
             s1.len() == t2.len()
                 && s1
                     .iter()
                     .zip(t2.iter())
-                    .all(|(x, y)| expr_eq(x, y, cfg, d))
+                    .all(|(x, y)| expr_eq_inner(x, y, cfg, d, false, eb))
         }
 
-        // Open Interval(a, b) vs 2-element FiniteSet or Tuple (e.g. `(1, 3)` vs `{1, 3}`)
+        // Open Interval(a, b) vs 2-element Tuple ONLY (ambiguous `(1, 3)` pair notation),
+        // NEVER vs FiniteSet `{0, 1}`! (Fixes P1-04: `0 < x < 1` vs `{0, 1}` -> False)
         (
             Expr::Interval {
                 start,
@@ -619,14 +1026,14 @@ fn compare_sets_and_tuples(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usiz
                 left_open: true,
                 right_open: true,
             },
-            Expr::FiniteSet(elems) | Expr::Tuple(elems),
+            Expr::Tuple(elems),
         ) if elems.len() == 2 => {
             let pair = Expr::Tuple(vec![(**start).clone(), (**end).clone()]);
-            compare_sets_and_tuples(&pair, &b_set, cfg, d)
+            compare_sets_and_tuples(&pair, &b_set, cfg, d, eb)
         }
 
         (
-            Expr::FiniteSet(elems) | Expr::Tuple(elems),
+            Expr::Tuple(elems),
             Expr::Interval {
                 start,
                 end,
@@ -635,7 +1042,7 @@ fn compare_sets_and_tuples(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usiz
             },
         ) if elems.len() == 2 => {
             let pair = Expr::Tuple(vec![(**start).clone(), (**end).clone()]);
-            compare_sets_and_tuples(&a_set, &pair, cfg, d)
+            compare_sets_and_tuples(&a_set, &pair, cfg, d, eb)
         }
 
         _ => false,
@@ -663,10 +1070,13 @@ fn flatten_union(items: &[Expr]) -> Vec<Expr> {
     out
 }
 
-fn dedup_elements(items: &[Expr], cfg: &VerifyConfig, d: usize) -> Vec<Expr> {
+fn dedup_elements(items: &[Expr], cfg: &VerifyConfig, d: usize, eb: &mut EvalBudget) -> Vec<Expr> {
     let mut unique: Vec<Expr> = Vec::with_capacity(items.len());
     for item in items {
-        if !unique.iter().any(|u| expr_eq(u, item, cfg, d)) {
+        if !unique
+            .iter()
+            .any(|u| expr_eq_inner(u, item, cfg, d, false, eb))
+        {
             unique.push(item.clone());
         }
     }
@@ -674,7 +1084,13 @@ fn dedup_elements(items: &[Expr], cfg: &VerifyConfig, d: usize) -> Vec<Expr> {
 }
 
 /// Order-independent 1-to-1 matching for small/medium sets.
-fn compare_unordered_list(a: &[Expr], b: &[Expr], cfg: &VerifyConfig, d: usize) -> bool {
+fn compare_unordered_list(
+    a: &[Expr],
+    b: &[Expr],
+    cfg: &VerifyConfig,
+    d: usize,
+    eb: &mut EvalBudget,
+) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -682,7 +1098,7 @@ fn compare_unordered_list(a: &[Expr], b: &[Expr], cfg: &VerifyConfig, d: usize) 
     for x in a {
         let mut matched = false;
         for (j, y) in b.iter().enumerate() {
-            if !used[j] && expr_eq(x, y, cfg, d) {
+            if !used[j] && expr_eq_inner(x, y, cfg, d, false, eb) {
                 used[j] = true;
                 matched = true;
                 break;
@@ -695,20 +1111,25 @@ fn compare_unordered_list(a: &[Expr], b: &[Expr], cfg: &VerifyConfig, d: usize) 
     true
 }
 
-fn compare_numeric_or_algebraic(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, _d: usize) -> bool {
-    // 1. Atomic number / percentage rules (exact mirror of `grader.py::sympy_numeric_eq`):
-    //    - `28% == 28` -> True (both atomic integer or pct-integer)
-    //    - `28% == 0.28` -> True (one is atomic float, evaluated via doit -> 0.28 == 0.28)
-    //    - `28/100 == 28` -> False (Rational vs Int, neither is Float or Percent!)
+fn compare_numeric_or_algebraic(
+    gold: &Expr,
+    pred: &Expr,
+    cfg: &VerifyConfig,
+    _d: usize,
+    eb: &mut EvalBudget,
+) -> bool {
+    // 1. Atomic number / percentage rules:
+    //    - `28% == 28` -> True (upstream compat) AND `100% == 1` -> True (exact value, P1-10!)
+    //    - `28% == 0.28` -> True
+    //    - `28/100 == 28` -> False
     //    - `1/3 == 0.333` -> True at float_rounding=3, False at float_rounding=4
+    //    - `1000000000000.0 == 1000000000001` -> False (exact decimal quantization, P1-11!)
     if is_atomic_number(gold) || is_atomic_number(pred) {
         if is_atomic_float(gold) || is_atomic_float(pred) {
-            if let (Some(ga), Some(pb)) = (eval_real_const(gold), eval_real_const(pred)) {
-                if float_rounded_eq(ga, pb, cfg.float_rounding) {
-                    return true;
-                }
+            if !gold.free_symbols().is_empty() || !pred.free_symbols().is_empty() {
+                return false;
             }
-            // Also check exact rational value if decimal literal vs rational
+            // Prefer exact rational decimal quantization when both sides are exact/decimal rationals (P1-11)
             if let (Some(ra), Some(rb)) = (
                 expr_to_exact_or_decimal_rational(gold, cfg),
                 expr_to_exact_or_decimal_rational(pred, cfg),
@@ -716,10 +1137,20 @@ fn compare_numeric_or_algebraic(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, _d
                 if ra == rb {
                     return true;
                 }
+                if let (Some(qa), Some(qb)) = (
+                    round_rational_to_places(&ra, cfg.float_rounding),
+                    round_rational_to_places(&rb, cfg.float_rounding),
+                ) {
+                    return qa == qb;
+                }
             }
-            // Fall through if one side has free variables (cannot equal a constant float)
-            if !gold.free_symbols().is_empty() || !pred.free_symbols().is_empty() {
-                return false;
+            if let (Some(ga), Some(pb)) = (
+                eval_real_const_budgeted(gold, cfg.budget.max_depth, eb),
+                eval_real_const_budgeted(pred, cfg.budget.max_depth, eb),
+            ) {
+                if float_rounded_eq(ga, pb, cfg.float_rounding) {
+                    return true;
+                }
             }
             return false;
         }
@@ -727,11 +1158,19 @@ fn compare_numeric_or_algebraic(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, _d
         if is_atomic_int(gold) && is_atomic_int(pred) {
             let (gi, gp) = unwrap_pct(gold);
             let (pi, pp) = unwrap_pct(pred);
-            // If either is Percent(Int), `28% == 28` compares the raw integers (matching grader.py lines 155-158)!
-            if gp || pp {
-                return gi == pi;
+            if gi == pi {
+                return true;
             }
-            return gi == pi;
+            // Also check true mathematical value when one side is a percent (`100% == 1`, P1-10)
+            if gp != pp {
+                if let (Some(ra), Some(rb)) = (
+                    eval_exact_rational(gold, &cfg.budget, 0),
+                    eval_exact_rational(pred, &cfg.budget, 0),
+                ) {
+                    return ra == rb;
+                }
+            }
+            return false;
         }
     }
 
@@ -754,7 +1193,10 @@ fn compare_numeric_or_algebraic(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, _d
         } else {
             cfg.numeric_precision
         };
-        if let (Some(ga), Some(pb)) = (eval_real_const(gold), eval_real_const(pred)) {
+        if let (Some(ga), Some(pb)) = (
+            eval_real_const_budgeted(gold, cfg.budget.max_depth, eb),
+            eval_real_const_budgeted(pred, cfg.budget.max_depth, eb),
+        ) {
             if ga.is_infinite() || pb.is_infinite() {
                 return ga == pb;
             }
@@ -762,27 +1204,74 @@ fn compare_numeric_or_algebraic(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, _d
         }
         let empty = HashMap::new();
         if let (Some(ga), Some(pb)) = (
-            eval_complex(gold, &empty, 0, cfg.budget.max_depth),
-            eval_complex(pred, &empty, 0, cfg.budget.max_depth),
+            eval_complex_budgeted(gold, &empty, 0, cfg.budget.max_depth, eb),
+            eval_complex_budgeted(pred, &empty, 0, cfg.budget.max_depth, eb),
         ) {
             return approx_complex_eq(ga, pb, eff_prec);
         }
         return false;
     }
 
-    // 4. Multi-point probing for expressions with free variables (algebraic, trig, radicals, sums, undefined funcs)
-    probe_symbolic_equivalence(gold, pred, &vars.into_iter().collect::<Vec<_>>(), cfg)
+    // 4. Independent multi-point probing across positive & negative reals (and complex fallback)
+    probe_symbolic_equivalence(gold, pred, &vars.into_iter().collect::<Vec<_>>(), cfg, eb)
 }
 
 fn expr_to_exact_or_decimal_rational(expr: &Expr, cfg: &VerifyConfig) -> Option<BigRational> {
-    match expr {
-        Expr::Float(_, s) => decimal_str_to_rational(s),
-        Expr::Percent(inner) => {
-            let v = expr_to_exact_or_decimal_rational(inner, cfg)?;
-            Some(v / BigRational::from_integer(100.into()))
-        }
-        other => eval_exact_rational(other, &cfg.budget, 0),
+    expr_to_exact_or_decimal_rational_inner(expr, cfg, 0)
+}
+
+fn expr_to_exact_or_decimal_rational_inner(
+    expr: &Expr,
+    cfg: &VerifyConfig,
+    depth: usize,
+) -> Option<BigRational> {
+    if depth > cfg.budget.max_depth {
+        return None;
     }
+    let check_bits = |r: &BigRational| -> Option<BigRational> {
+        if r.numer().bits() > cfg.budget.max_bigint_bits
+            || r.denom().bits() > cfg.budget.max_bigint_bits
+        {
+            None
+        } else {
+            Some(r.clone())
+        }
+    };
+    let d = depth + 1;
+    let r = match expr {
+        Expr::Float(_, s) => decimal_str_to_rational(s)?,
+        Expr::Percent(inner) => {
+            let v = expr_to_exact_or_decimal_rational_inner(inner, cfg, d)?;
+            v / BigRational::from_integer(100.into())
+        }
+        Expr::Neg(inner) => -expr_to_exact_or_decimal_rational_inner(inner, cfg, d)?,
+        Expr::Add(terms) => {
+            let mut sum = BigRational::from_integer(0.into());
+            for t in terms {
+                sum += expr_to_exact_or_decimal_rational_inner(t, cfg, d)?;
+                check_bits(&sum)?;
+            }
+            sum
+        }
+        Expr::Mul(factors) => {
+            let mut prod = BigRational::from_integer(1.into());
+            for f in factors {
+                prod *= expr_to_exact_or_decimal_rational_inner(f, cfg, d)?;
+                check_bits(&prod)?;
+            }
+            prod
+        }
+        Expr::Div(a, b) => {
+            let va = expr_to_exact_or_decimal_rational_inner(a, cfg, d)?;
+            let vb = expr_to_exact_or_decimal_rational_inner(b, cfg, d)?;
+            if vb == BigRational::from_integer(0.into()) {
+                return None;
+            }
+            va / vb
+        }
+        other => eval_exact_rational(other, &cfg.budget, d)?,
+    };
+    check_bits(&r)
 }
 
 fn approx_real_eq(a: f64, b: f64, numeric_precision: usize) -> bool {
@@ -796,7 +1285,6 @@ fn approx_real_eq(a: f64, b: f64, numeric_precision: usize) -> bool {
     if mag == 0.0 {
         return true;
     }
-    // Use relative tolerance so `1/2^99` vs `1/2^98` are NOT falsely treated as equal!
     if a == 0.0 || b == 0.0 {
         return diff <= rel_tol;
     }
@@ -820,34 +1308,40 @@ fn approx_complex_eq(a: Complex64, b: Complex64, numeric_precision: usize) -> bo
     diff <= rel_tol * mag
 }
 
-/// Evaluate `gold` and `pred` across multiple deterministic positive-real and complex sample points.
-/// Handles identities like `tan^2(y) + 1 == sec^2(y)`, `(x+1)^2 == x^2+2x+1`, `1/(3*cbrt(x)^2) == 1/(3*x^(2/3))`,
-/// `2*sin(b)*cos(a) == sin(a+b)-sin(a-b)`, and symbolic sums `Sum(F_k F_{n-k-1}, k=0..n-1)`.
+/// Evaluate `gold` and `pred` across algebraically independent positive & negative real samples
+/// (and complex samples if real evaluation fails everywhere), rejecting domain mismatches (P0-01, P0-02).
 fn probe_symbolic_equivalence(
     gold: &Expr,
     pred: &Expr,
     vars: &[String],
     cfg: &VerifyConfig,
+    eb: &mut EvalBudget,
 ) -> bool {
     let has_sum_or_prod = contains_sum_or_prod(gold) || contains_sum_or_prod(pred);
 
-    // Phase A: Positive real test points (works cleanly for real roots like `cbrt(x)`, `x^{2/3}`, `ln(x)`, `|x|`, and integer `n` for sums)
+    // Phase A: 12 independent real probes (6 positive + 6 negative/mixed) without early acceptance!
     let mut valid_real = 0usize;
-    for s_idx in 0..8usize {
+    let mut domain_mismatch = 0usize;
+    let num_real_samples = if has_sum_or_prod { 8 } else { 12 };
+
+    for s_idx in 0..num_real_samples {
+        if !eb.tick() {
+            return false;
+        }
         let mut env = HashMap::with_capacity(vars.len());
         for (v_idx, vname) in vars.iter().enumerate() {
             let val = if has_sum_or_prod {
-                // Integer bounds for sums/products (n = 3, 4, 5, 6, ...)
-                (3 + ((s_idx + v_idx * 2) % 7)) as f64
+                let seed = ((s_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03))
+                    ^ ((v_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                (3 + (splitmix64_unit(seed) * 7.0) as usize) as f64
             } else {
-                // Well-spaced positive irrational-like values in (0.4, 4.0) avoiding 0, 1, pi/2
-                0.41731 + 0.3719 * ((s_idx + 1) as f64) + 0.5137 * ((v_idx + 1) as f64)
+                sample_independent_real(s_idx, v_idx, true)
             };
             env.insert(vname.clone(), val);
         }
         match (
-            eval_real(gold, &env, 0, cfg.budget.max_depth),
-            eval_real(pred, &env, 0, cfg.budget.max_depth),
+            eval_real_budgeted(gold, &env, 0, cfg.budget.max_depth, eb),
+            eval_real_budgeted(pred, &env, 0, cfg.budget.max_depth, eb),
         ) {
             (Some(ga), Some(pb)) => {
                 if !approx_real_eq(ga, pb, 9) {
@@ -856,35 +1350,61 @@ fn probe_symbolic_equivalence(
                 valid_real += 1;
             }
             (Some(_), None) | (None, Some(_)) => {
-                // Domain mismatch on this sample; continue unless all fail
+                // One side is defined on this real point while the other is outside its domain
+                // (e.g. `sqrt(x - 2)^2` vs `x - 2`, or `|x|+1` vs `sqrt(x)^2+1`) -> reject! (P0-02)
+                domain_mismatch += 1;
+                if domain_mismatch >= 2 {
+                    return false;
+                }
             }
             (None, None) => {}
         }
     }
-    if valid_real >= 3 {
+    if domain_mismatch > 0 {
+        return false;
+    }
+    if valid_real >= 4 {
         return true;
     }
 
-    // Phase B: Complex test points (handles complex-only expressions or expressions undefined on positive reals)
+    // Phase B: Independent complex test points (only for complex-only expressions or expressions undefined on reals)
     let mut valid_complex = 0usize;
-    for s_idx in 0..6usize {
+    let mut complex_mismatch = 0usize;
+    for s_idx in 0..8usize {
+        if !eb.tick() {
+            return false;
+        }
         let mut env = HashMap::with_capacity(vars.len());
         for (v_idx, vname) in vars.iter().enumerate() {
-            let re = 0.531 + 0.419 * ((s_idx + 1) as f64) + 0.317 * ((v_idx + 1) as f64);
-            let im = 0.271 + 0.193 * ((s_idx + v_idx + 1) as f64);
+            let seed_re = ((s_idx as u64).wrapping_mul(0xA076_1D64_78BD_642F))
+                ^ ((v_idx as u64).wrapping_mul(0xE703_7ED1_A0B4_28DB))
+                ^ 0x1337_BEEF;
+            let seed_im = seed_re.wrapping_add(0x8EBC_6AF0_9C88_C6E3);
+            let re = (splitmix64_unit(seed_re) * 6.0) - 3.0;
+            let im = 0.25 + splitmix64_unit(seed_im) * 2.5;
+            let im = if s_idx % 2 == 0 { im } else { -im };
             env.insert(vname.clone(), Complex64::new(re, im));
         }
-        if let (Some(ga), Some(pb)) = (
-            eval_complex(gold, &env, 0, cfg.budget.max_depth),
-            eval_complex(pred, &env, 0, cfg.budget.max_depth),
+        match (
+            eval_complex_budgeted(gold, &env, 0, cfg.budget.max_depth, eb),
+            eval_complex_budgeted(pred, &env, 0, cfg.budget.max_depth, eb),
         ) {
-            if !approx_complex_eq(ga, pb, 9) {
-                return false;
+            (Some(ga), Some(pb)) => {
+                if !approx_complex_eq(ga, pb, 9) {
+                    return false;
+                }
+                valid_complex += 1;
             }
-            valid_complex += 1;
+            (Some(_), None) | (None, Some(_)) => {
+                complex_mismatch += 1;
+                if complex_mismatch >= 2 {
+                    return false;
+                }
+            }
+            (None, None) => {}
         }
     }
-    valid_complex >= 3
+    valid_complex >= 4 && complex_mismatch == 0
 }
 
 fn contains_limit(expr: &Expr) -> bool {

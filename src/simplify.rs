@@ -2,11 +2,10 @@
 
 use crate::ast::{Expr, FuncKind, MathConst, RelOp};
 use crate::config::BudgetConfig;
-use crate::numeric::{eval_exact_rational, eval_real, eval_real_const};
+use crate::numeric::{eval_exact_rational, eval_real_const};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, ToPrimitive, Zero};
-use std::collections::HashMap;
 
 /// Perform bounded bottom-up simplification:
 /// - Fold exact rational arithmetic (within bit budget)
@@ -76,19 +75,44 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                 }
             }
 
-            // Fold exact rational constants
+            // Propagate NaN / ComplexInfinity before folding
+            if flat.iter().any(|e| matches!(e, Expr::Const(MathConst::NaN))) {
+                return Expr::Const(MathConst::NaN);
+            }
+            if flat
+                .iter()
+                .any(|e| matches!(e, Expr::Const(MathConst::ComplexInfinity)))
+            {
+                return Expr::Const(MathConst::ComplexInfinity);
+            }
+
+            // Fold exact rational constants (within BigInt bit budget)
             let mut const_sum = BigRational::zero();
             let mut has_const = false;
             let mut rest = Vec::new();
             for item in flat {
                 match item {
                     Expr::Int(n) => {
-                        const_sum += BigRational::from_integer(n);
-                        has_const = true;
+                        let cand = &const_sum + BigRational::from_integer(n.clone());
+                        if cand.numer().bits() <= budget.max_bigint_bits
+                            && cand.denom().bits() <= budget.max_bigint_bits
+                        {
+                            const_sum = cand;
+                            has_const = true;
+                        } else {
+                            rest.push(Expr::Int(n));
+                        }
                     }
                     Expr::Rational(r) => {
-                        const_sum += r;
-                        has_const = true;
+                        let cand = &const_sum + &r;
+                        if cand.numer().bits() <= budget.max_bigint_bits
+                            && cand.denom().bits() <= budget.max_bigint_bits
+                        {
+                            const_sum = cand;
+                            has_const = true;
+                        } else {
+                            rest.push(Expr::Rational(r));
+                        }
                     }
                     other => rest.push(other),
                 }
@@ -125,7 +149,28 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                 return Expr::Mul(flat);
             }
 
-            // Fold exact rational constants (careful: do NOT swallow Percent marker!)
+            // Propagate NaN / Infinity / ComplexInfinity before applying zero-annihilation! (P0-09)
+            let has_nan = flat.iter().any(|e| e.contains_nan_or_zoo());
+            let has_inf = flat.iter().any(|e| {
+                matches!(
+                    e,
+                    Expr::Const(
+                        MathConst::Infinity | MathConst::NegInfinity | MathConst::ComplexInfinity
+                    )
+                )
+            });
+            let has_zero = flat.iter().any(|e| e.is_zero());
+            if flat.iter().any(|e| matches!(e, Expr::Const(MathConst::NaN))) {
+                return Expr::Const(MathConst::NaN);
+            }
+            if has_zero && (has_nan || has_inf) {
+                return Expr::Const(MathConst::NaN);
+            }
+            if has_nan {
+                return Expr::Const(MathConst::ComplexInfinity);
+            }
+
+            // Fold exact rational constants (careful: do NOT swallow Percent marker or exceed bit budget!)
             let mut const_prod = BigRational::one();
             let mut has_const = false;
             let mut rest = Vec::new();
@@ -135,15 +180,29 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                         if n.is_zero() {
                             return Expr::zero();
                         }
-                        const_prod *= BigRational::from_integer(n);
-                        has_const = true;
+                        let cand = &const_prod * BigRational::from_integer(n.clone());
+                        if cand.numer().bits() <= budget.max_bigint_bits
+                            && cand.denom().bits() <= budget.max_bigint_bits
+                        {
+                            const_prod = cand;
+                            has_const = true;
+                        } else {
+                            rest.push(Expr::Int(n));
+                        }
                     }
                     Expr::Rational(r) => {
                         if r.is_zero() {
                             return Expr::zero();
                         }
-                        const_prod *= r;
-                        has_const = true;
+                        let cand = &const_prod * &r;
+                        if cand.numer().bits() <= budget.max_bigint_bits
+                            && cand.denom().bits() <= budget.max_bigint_bits
+                        {
+                            const_prod = cand;
+                            has_const = true;
+                        } else {
+                            rest.push(Expr::Rational(r));
+                        }
                     }
                     Expr::Neg(inner) => {
                         const_prod = -const_prod;
@@ -195,16 +254,12 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
         Expr::Pow(a, b) => {
             let a = simplify_inner(*a, budget, d, steps);
             let b = simplify_inner(*b, budget, d, steps);
-            if let Expr::Int(ref e) = b {
-                if e.is_one() {
-                    return a;
-                }
-                if e.is_zero() && !a.is_zero() {
-                    return Expr::one();
-                }
+            if a.contains_nan_or_zoo() || b.contains_nan_or_zoo() {
+                return Expr::Const(MathConst::NaN);
             }
+            // Dispatch matrix powers BEFORE scalar exponent-zero identity (`A^0 = I`, not `1`! P1-15)
             if let Expr::Matrix { rows, cols, data } = &a {
-                if *rows == *cols {
+                if *rows == *cols && rows.checked_mul(*cols) == Some(data.len()) {
                     if let Expr::Int(ref e) = b {
                         if *e == BigInt::from(-1) {
                             if let Some(inv) = invert_matrix_exact(*rows, data, budget) {
@@ -219,6 +274,26 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                         }
                     }
                 }
+                return Expr::Pow(Box::new(a), Box::new(b));
+            }
+            if let Expr::Int(ref e) = b {
+                if e.is_one() {
+                    return a;
+                }
+                if e.is_zero()
+                    && !a.is_zero()
+                    && !matches!(
+                        a,
+                        Expr::Const(
+                            MathConst::Infinity
+                                | MathConst::NegInfinity
+                                | MathConst::ComplexInfinity
+                                | MathConst::NaN
+                        )
+                    )
+                {
+                    return Expr::one();
+                }
             }
             if let Some(r) = eval_exact_rational(&Expr::Pow(Box::new(a.clone()), Box::new(b.clone())), budget, d) {
                 return rational_to_expr(r);
@@ -229,6 +304,9 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
         Expr::Transpose(m) => {
             let m = simplify_inner(*m, budget, d, steps);
             if let Expr::Matrix { rows, cols, data } = m {
+                if rows.checked_mul(cols) != Some(data.len()) {
+                    return Expr::Transpose(Box::new(Expr::Matrix { rows, cols, data }));
+                }
                 let mut tdata = Vec::with_capacity(rows * cols);
                 for c in 0..cols {
                     for r in 0..rows {
@@ -464,7 +542,11 @@ fn mul_with_matrices(
     steps: &mut usize,
 ) -> Option<Expr> {
     let mut acc = factors[0].clone();
+    let max_mat_nodes = budget.max_ast_nodes.saturating_mul(2);
     for f in &factors[1..] {
+        if *steps >= budget.max_rewrite_steps {
+            return None;
+        }
         acc = match (acc, f.clone()) {
             (
                 Expr::Matrix {
@@ -478,12 +560,35 @@ fn mul_with_matrices(
                     data: d2,
                 },
             ) => {
-                if c1 != r2 || r1 * c2 > 256 {
+                if c1 != r2
+                    || r1.checked_mul(c1) != Some(d1.len())
+                    || r2.checked_mul(c2) != Some(d2.len())
+                    || r1.checked_mul(c2).is_none_or(|cells| cells > 256)
+                {
+                    return None;
+                }
+                // Guard against exponential symbolic AST blowup across chained matrix products (P0-08)
+                let est_nodes: usize = d1
+                    .iter()
+                    .map(|e| e.node_count_capped(max_mat_nodes))
+                    .sum::<usize>()
+                    .saturating_mul(c2.max(1))
+                    .saturating_add(
+                        d2.iter()
+                            .map(|e| e.node_count_capped(max_mat_nodes))
+                            .sum::<usize>()
+                            .saturating_mul(r1.max(1)),
+                    );
+                if est_nodes > max_mat_nodes {
                     return None;
                 }
                 let mut out = Vec::with_capacity(r1 * c2);
+                let mut total_out_nodes = 0usize;
                 for i in 0..r1 {
                     for j in 0..c2 {
+                        if *steps >= budget.max_rewrite_steps {
+                            return None;
+                        }
                         let mut sum_terms = Vec::with_capacity(c1);
                         for k in 0..c1 {
                             sum_terms.push(Expr::Mul(vec![
@@ -491,7 +596,13 @@ fn mul_with_matrices(
                                 d2[k * c2 + j].clone(),
                             ]));
                         }
-                        out.push(simplify_inner(Expr::Add(sum_terms), budget, d, steps));
+                        let cell = simplify_inner(Expr::Add(sum_terms), budget, d, steps);
+                        total_out_nodes = total_out_nodes
+                            .saturating_add(cell.node_count_capped(max_mat_nodes));
+                        if total_out_nodes > max_mat_nodes {
+                            return None;
+                        }
+                        out.push(cell);
                     }
                 }
                 Expr::Matrix {
@@ -515,14 +626,23 @@ fn mul_with_matrices(
                     data,
                 },
                 scalar,
-            ) => Expr::Matrix {
-                rows,
-                cols,
-                data: data
-                    .into_iter()
-                    .map(|x| simplify_inner(Expr::Mul(vec![scalar.clone(), x]), budget, d, steps))
-                    .collect(),
-            },
+            ) => {
+                if rows.checked_mul(cols) != Some(data.len()) {
+                    return None;
+                }
+                let s_nodes = scalar.node_count_capped(max_mat_nodes);
+                if s_nodes.saturating_mul(data.len()) > max_mat_nodes {
+                    return None;
+                }
+                Expr::Matrix {
+                    rows,
+                    cols,
+                    data: data
+                        .into_iter()
+                        .map(|x| simplify_inner(Expr::Mul(vec![scalar.clone(), x]), budget, d, steps))
+                        .collect(),
+                }
+            }
             (a, b) => Expr::Mul(vec![a, b]),
         };
     }
@@ -889,6 +1009,70 @@ pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
     }
 }
 
+/// Prove whether a list of piecewise branch conditions (with at most one `None` fallback)
+/// are pairwise disjoint on the real line (fixes P1-16 while preserving valid disjoint reordering!).
+pub fn conditions_pairwise_disjoint(conds: &[Option<&Expr>], budget: &BudgetConfig) -> bool {
+    let mut none_count = 0usize;
+    let mut explicit = Vec::new();
+    for c in conds {
+        match c {
+            None => none_count += 1,
+            Some(e) => explicit.push(*e),
+        }
+    }
+    if none_count > 1 {
+        return false;
+    }
+    if explicit.len() <= 1 {
+        return true;
+    }
+
+    let mut common_var: Option<String> = None;
+    let mut lists: Vec<Vec<NumInterval>> = Vec::with_capacity(explicit.len());
+    for cond in explicit {
+        let unwrapped = cond.unwrap_undefined_funcs();
+        let free = unwrapped.free_symbols();
+        if free.len() != 1 {
+            return false;
+        }
+        let var = free.into_iter().next().unwrap();
+        match &common_var {
+            None => common_var = Some(var.clone()),
+            Some(v) if v != &var => return false,
+            _ => {}
+        }
+        let rels: Vec<&Expr> = match &unwrapped {
+            Expr::And(v) => v.iter().collect(),
+            r @ Expr::Relation { .. } => vec![r],
+            _ => return false,
+        };
+        let mut current: Vec<NumInterval> = vec![NumInterval {
+            start: f64::NEG_INFINITY,
+            end: f64::INFINITY,
+            left_open: true,
+            right_open: true,
+            start_expr: Expr::Const(MathConst::NegInfinity),
+            end_expr: Expr::Const(MathConst::Infinity),
+        }];
+        for rel in rels {
+            let Some(ivs) = single_relation_to_intervals(rel, &var, budget) else {
+                return false;
+            };
+            current = intersect_interval_lists(&current, &ivs);
+        }
+        lists.push(current);
+    }
+
+    for i in 0..lists.len() {
+        for j in (i + 1)..lists.len() {
+            if !intersect_interval_lists(&lists[i], &lists[j]).is_empty() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) -> Option<Vec<NumInterval>> {
     let Expr::Relation { op, lhs, rhs } = rel else {
         return None;
@@ -902,41 +1086,33 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
         return Some(ivs);
     }
 
-    // Case 2: Linear relation `a * var + b op 0` where diff = lhs - rhs
+    // Case 2: Exact structural affine extraction `a * var + b op 0` (fixes P1-01 & P1-02)
     let diff = Expr::Add(vec![(**lhs).clone(), Expr::Neg(Box::new((**rhs).clone()))]);
-    let mut env0 = HashMap::new();
-    env0.insert(var.to_string(), 0.0);
-    let mut env1 = HashMap::new();
-    env1.insert(var.to_string(), 1.0);
-    let mut env2 = HashMap::new();
-    env2.insert(var.to_string(), 2.0);
-    let mut env_neg = HashMap::new();
-    env_neg.insert(var.to_string(), -1.5);
-
-    let y0 = eval_real(&diff, &env0, 0, budget.max_depth)?;
-    let y1 = eval_real(&diff, &env1, 0, budget.max_depth)?;
-    let y2 = eval_real(&diff, &env2, 0, budget.max_depth)?;
-    let yn = eval_real(&diff, &env_neg, 0, budget.max_depth)?;
-
-    let slope = y1 - y0;
-    // Verify linearity at x=2 and x=-1.5
-    if (y2 - (y0 + 2.0 * slope)).abs() > 1e-9 || (yn - (y0 - 1.5 * slope)).abs() > 1e-9 {
-        return None;
-    }
-    if slope.abs() < 1e-12 {
+    let (a_expr_raw, b_expr_raw) = extract_affine(&diff, var, 0, budget.max_depth)?;
+    let a_expr = simplify_basic(a_expr_raw, budget);
+    let b_expr = simplify_basic(b_expr_raw, budget);
+    let slope = eval_real_const(&a_expr)?;
+    let intercept = eval_real_const(&b_expr)?;
+    if !slope.is_finite() || !intercept.is_finite() || slope.abs() < 1e-12 {
         return None;
     }
 
-    // Solve `slope * x + y0 op 0` -> `x op' (-y0 / slope)`
-    let bound = -y0 / slope;
+    // Solve `slope * x + intercept op 0` -> `x op' (-intercept / slope)`
+    let bound = -intercept / slope;
     let bound_expr = if let (Expr::Symbol(s), other) | (other, Expr::Symbol(s)) = (&**lhs, &**rhs) {
-        if s == var {
+        if s == var && !other.free_symbols().contains(var) {
             other.clone()
         } else {
-            Expr::Float(bound, format!("{}", bound))
+            simplify_basic(
+                Expr::Div(Box::new(Expr::Neg(Box::new(b_expr))), Box::new(a_expr)),
+                budget,
+            )
         }
     } else {
-        Expr::Float(bound, format!("{}", bound))
+        simplify_basic(
+            Expr::Div(Box::new(Expr::Neg(Box::new(b_expr))), Box::new(a_expr)),
+            budget,
+        )
     };
 
     let eff_op = if slope < 0.0 { op.flip() } else { *op };
@@ -1042,7 +1218,8 @@ fn match_abs_var_relation(
         }
         RelOp::Ge | RelOp::Gt => {
             let open = op == RelOp::Gt;
-            if c <= 0.0 {
+            // `|x| >= 0` is all reals, whereas `|x| > 0` excludes 0 -> `(-oo, 0) U (0, oo)`! (P1-03)
+            if c < 0.0 || (c == 0.0 && op == RelOp::Ge) {
                 return Some(vec![NumInterval {
                     start: f64::NEG_INFINITY,
                     end: f64::INFINITY,
@@ -1070,6 +1247,112 @@ fn match_abs_var_relation(
                     end_expr: Expr::Const(MathConst::Infinity),
                 },
             ])
+        }
+        _ => None,
+    }
+}
+
+/// Structurally decompose `expr` into `(a, b)` such that `expr == a * var + b` where neither `a`
+/// nor `b` references `var`. Returns `None` for any nonlinear expression (e.g. `x^2`, `x*(x-1)`).
+fn extract_affine(expr: &Expr, var: &str, depth: usize, max_depth: usize) -> Option<(Expr, Expr)> {
+    if depth > max_depth {
+        return None;
+    }
+    if !expr.free_symbols().contains(var) {
+        return Some((Expr::zero(), expr.clone()));
+    }
+    let d = depth + 1;
+    match expr {
+        Expr::Symbol(s) if s == var => Some((Expr::one(), Expr::zero())),
+        Expr::Neg(inner) => {
+            let (a, b) = extract_affine(inner, var, d, max_depth)?;
+            Some((Expr::Neg(Box::new(a)), Expr::Neg(Box::new(b))))
+        }
+        Expr::Add(terms) => {
+            let mut a_terms = Vec::with_capacity(terms.len());
+            let mut b_terms = Vec::with_capacity(terms.len());
+            for t in terms {
+                let (a, b) = extract_affine(t, var, d, max_depth)?;
+                if !a.is_zero() {
+                    a_terms.push(a);
+                }
+                if !b.is_zero() {
+                    b_terms.push(b);
+                }
+            }
+            let a_out = match a_terms.len() {
+                0 => Expr::zero(),
+                1 => a_terms.pop().unwrap(),
+                _ => Expr::Add(a_terms),
+            };
+            let b_out = match b_terms.len() {
+                0 => Expr::zero(),
+                1 => b_terms.pop().unwrap(),
+                _ => Expr::Add(b_terms),
+            };
+            Some((a_out, b_out))
+        }
+        Expr::Mul(factors) => {
+            let mut var_factor: Option<(Expr, Expr)> = None;
+            let mut const_factors = Vec::new();
+            for f in factors {
+                if f.free_symbols().contains(var) {
+                    if var_factor.is_some() {
+                        // Product of two factors containing `var` -> nonlinear!
+                        return None;
+                    }
+                    var_factor = Some(extract_affine(f, var, d, max_depth)?);
+                } else {
+                    const_factors.push(f.clone());
+                }
+            }
+            let (a, b) = var_factor.unwrap_or((Expr::zero(), Expr::one()));
+            if const_factors.is_empty() {
+                return Some((a, b));
+            }
+            let c = if const_factors.len() == 1 {
+                const_factors.pop().unwrap()
+            } else {
+                Expr::Mul(const_factors)
+            };
+            let new_a = if a.is_zero() {
+                Expr::zero()
+            } else {
+                Expr::Mul(vec![c.clone(), a])
+            };
+            let new_b = if b.is_zero() {
+                Expr::zero()
+            } else {
+                Expr::Mul(vec![c, b])
+            };
+            Some((new_a, new_b))
+        }
+        Expr::Div(num, den) => {
+            if den.free_symbols().contains(var) {
+                return None;
+            }
+            let (a, b) = extract_affine(num, var, d, max_depth)?;
+            let new_a = if a.is_zero() {
+                Expr::zero()
+            } else {
+                Expr::Div(Box::new(a), den.clone())
+            };
+            let new_b = if b.is_zero() {
+                Expr::zero()
+            } else {
+                Expr::Div(Box::new(b), den.clone())
+            };
+            Some((new_a, new_b))
+        }
+        Expr::Pow(base, exp) => {
+            if !exp.free_symbols().contains(var) {
+                if let Some(ev) = eval_real_const(exp) {
+                    if (ev - 1.0).abs() < 1e-12 {
+                        return extract_affine(base, var, d, max_depth);
+                    }
+                }
+            }
+            None
         }
         _ => None,
     }

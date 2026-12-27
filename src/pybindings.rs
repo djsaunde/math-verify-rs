@@ -6,12 +6,16 @@ use crate::config::{
     LatexExtractionConfig, NormalizationConfig, StringExtractionConfig, VerifyConfig,
 };
 use crate::extractor::extract_and_parse;
-use crate::verifier::{expr_eq, verify_items};
+use crate::verifier::{expr_eq, verify_items, verify_items_checked};
 use num_bigint::BigInt;
-use pyo3::exceptions::PyValueError;
+use pyo3::create_exception;
+use pyo3::exceptions::{PyBaseException, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList};
+use pyo3::types::{PyAny, PyBool, PyInt, PyList};
 use rayon::prelude::*;
+use std::time::{Duration, Instant};
+
+create_exception!(_math_verify_rs, TimeoutException, PyBaseException);
 
 /// Opaque, fast Rust mathematical expression exposed to Python.
 #[pyclass(name = "MathExpr", frozen)]
@@ -30,25 +34,26 @@ impl PyMathExpr {
         self.inner.to_string()
     }
 
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
+        let cfg = VerifyConfig::default();
         if let Ok(other_expr) = other.extract::<PyRef<'_, PyMathExpr>>() {
-            return expr_eq(&self.inner, &other_expr.inner, &VerifyConfig::default(), 0);
+            let a = self.inner.clone();
+            let b = other_expr.inner.clone();
+            return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
         }
-        if let Ok(i) = other.extract::<i64>() {
-            return expr_eq(
-                &self.inner,
-                &Expr::Int(BigInt::from(i)),
-                &VerifyConfig::default(),
-                0,
-            );
+        if other.is_instance_of::<PyInt>() && !other.is_instance_of::<PyBool>() {
+            if let Ok(s) = other.str() {
+                if let Ok(bi) = s.to_string().parse::<BigInt>() {
+                    let a = self.inner.clone();
+                    let b = Expr::Int(bi);
+                    return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
+                }
+            }
         }
         if let Ok(f) = other.extract::<f64>() {
-            return expr_eq(
-                &self.inner,
-                &Expr::Float(f, format!("{}", f)),
-                &VerifyConfig::default(),
-                0,
-            );
+            let a = self.inner.clone();
+            let b = Expr::Float(f, format!("{}", f));
+            return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
         }
         false
     }
@@ -180,6 +185,12 @@ impl PyLatexExtractionConfig {
     #[getter]
     fn boxed_match_priority(&self) -> i32 {
         self.inner.boxed_match_priority
+    }
+    #[getter]
+    fn normalization_config(&self) -> PyNormalizationConfig {
+        PyNormalizationConfig {
+            inner: self.inner.normalization_config.clone(),
+        }
     }
 }
 
@@ -321,18 +332,35 @@ fn py_single_to_parsed_item(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> Py
     if let Ok(s) = obj.extract::<String>() {
         return Ok(ParsedItem::Str(s));
     }
-    if let Ok(i) = obj.extract::<i64>() {
-        return Ok(ParsedItem::Expr(Expr::Int(BigInt::from(i))));
+    // Preserve arbitrary-precision Python `int` (fixes P2-12: `2**63 != 2**63 + 1`!)
+    if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
+        let s = obj.str()?.to_string();
+        if let Ok(bi) = s.parse::<BigInt>() {
+            return Ok(ParsedItem::Expr(Expr::Int(bi)));
+        }
     }
-    if let Ok(f) = obj.extract::<f64>() {
-        return Ok(ParsedItem::Expr(Expr::Float(f, format!("{}", f))));
+    if obj.is_instance_of::<pyo3::types::PyFloat>() {
+        if let Ok(f) = obj.extract::<f64>() {
+            return Ok(ParsedItem::Expr(Expr::Float(f, format!("{}", f))));
+        }
     }
-    // Fallback for external objects (e.g. SymPy expressions passed directly): parse their `str(obj)`!
+    // External exact objects (e.g. SymPy / Fraction / Decimal): parse `str(obj)` before lossy `f64`!
     let s = obj.str()?.to_string();
     if let Ok(e) = crate::parser::parse_plain_expr(&s, budget) {
         return Ok(ParsedItem::Expr(crate::simplify::simplify_basic(e, budget)));
     }
+    if let Ok(f) = obj.extract::<f64>() {
+        return Ok(ParsedItem::Expr(Expr::Float(f, format!("{}", f))));
+    }
     Ok(ParsedItem::Str(s))
+}
+
+fn timeout_to_deadline(timeout: Option<i64>) -> Result<Option<Instant>, ()> {
+    match timeout {
+        None => Ok(None),
+        Some(secs) if secs <= 0 => Err(()),
+        Some(secs) => Ok(Some(Instant::now() + Duration::from_secs(secs as u64))),
+    }
 }
 
 /// Drop-in replacement for `math_verify.parse(...)`.
@@ -355,13 +383,29 @@ fn parse(
     parsing_timeout: Option<i64>,
     raise_on_error: bool,
 ) -> PyResult<Vec<PyObject>> {
-    let _ = (parsing_timeout, raise_on_error);
+    let deadline = match timeout_to_deadline(parsing_timeout) {
+        Ok(dl) => dl,
+        Err(()) => {
+            if raise_on_error {
+                return Err(TimeoutException::new_err("parsing timed out"));
+            }
+            return Ok(Vec::new());
+        }
+    };
     let targets = extract_targets(extraction_config)?;
     let fb = parse_fallback_mode(fallback_mode)?;
     let em = parse_extraction_mode(extraction_mode)?;
     let budget = BudgetConfig::default();
 
     let items = py.allow_threads(|| extract_and_parse(pred, &targets, fb, em, &budget));
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            if raise_on_error {
+                return Err(TimeoutException::new_err("parsing timed out"));
+            }
+            return Ok(Vec::new());
+        }
+    }
 
     let mut py_out = Vec::with_capacity(items.len());
     for item in items {
@@ -395,19 +439,89 @@ fn verify(
     timeout_seconds: Option<i64>,
     raise_on_error: bool,
 ) -> PyResult<bool> {
-    let _ = (timeout_seconds, raise_on_error);
+    let deadline = match timeout_to_deadline(timeout_seconds) {
+        Ok(dl) => dl,
+        Err(()) => {
+            if raise_on_error {
+                return Err(TimeoutException::new_err("verification timed out"));
+            }
+            return Ok(false);
+        }
+    };
     let cfg = VerifyConfig {
         float_rounding,
         numeric_precision,
         strict,
         allow_set_relation_comp,
         budget: BudgetConfig::default(),
+        deadline,
     };
 
     let gold_items = py_to_parsed_items(gold, &cfg.budget)?;
     let target_items = py_to_parsed_items(target, &cfg.budget)?;
 
-    Ok(py.allow_threads(|| verify_items(&gold_items, &target_items, &cfg)))
+    match py.allow_threads(|| verify_items_checked(&gold_items, &target_items, &cfg)) {
+        Ok(res) => Ok(res),
+        Err(()) => {
+            if raise_on_error {
+                Err(TimeoutException::new_err("verification timed out"))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// High-throughput, GIL-free, Rayon-parallel batch `verify()` across pre-parsed gold/target pairs.
+#[pyfunction]
+#[pyo3(signature = (
+    golds,
+    targets,
+    float_rounding = 6,
+    numeric_precision = 15,
+    strict = true,
+    allow_set_relation_comp = false
+))]
+#[allow(clippy::too_many_arguments)]
+fn verify_batch(
+    py: Python<'_>,
+    golds: &Bound<'_, PyList>,
+    targets: &Bound<'_, PyList>,
+    float_rounding: i32,
+    numeric_precision: usize,
+    strict: bool,
+    allow_set_relation_comp: bool,
+) -> PyResult<Vec<bool>> {
+    if golds.len() != targets.len() {
+        return Err(PyValueError::new_err(format!(
+            "golds (len {}) and targets (len {}) must have the same length",
+            golds.len(),
+            targets.len()
+        )));
+    }
+    let cfg = VerifyConfig {
+        float_rounding,
+        numeric_precision,
+        strict,
+        allow_set_relation_comp,
+        budget: BudgetConfig::default(),
+        deadline: None,
+    };
+    let mut gold_rows = Vec::with_capacity(golds.len());
+    let mut target_rows = Vec::with_capacity(targets.len());
+    for g in golds.iter() {
+        gold_rows.push(py_to_parsed_items(&g, &cfg.budget)?);
+    }
+    for t in targets.iter() {
+        target_rows.push(py_to_parsed_items(&t, &cfg.budget)?);
+    }
+    Ok(py.allow_threads(|| {
+        gold_rows
+            .par_iter()
+            .zip(target_rows.par_iter())
+            .map(|(g, t)| verify_items(g, t, &cfg))
+            .collect()
+    }))
 }
 
 /// High-throughput, GIL-free, Rayon-parallel batch parse + verify for RLVR rollouts.
@@ -453,6 +567,7 @@ fn parse_and_verify_batch(
         strict,
         allow_set_relation_comp,
         budget: BudgetConfig::default(),
+        deadline: None,
     };
 
     let results = py.allow_threads(|| {
@@ -508,6 +623,7 @@ fn parse_batch(
 }
 
 pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("TimeoutException", m.py().get_type::<TimeoutException>())?;
     m.add_class::<PyMathExpr>()?;
     m.add_class::<PyNormalizationConfig>()?;
     m.add_class::<PyLatexExtractionConfig>()?;
@@ -515,6 +631,7 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStringExtractionConfig>()?;
     m.add_function(wrap_pyfunction!(parse, m)?)?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_batch, m)?)?;
     m.add_function(wrap_pyfunction!(parse_batch, m)?)?;
     m.add_function(wrap_pyfunction!(parse_and_verify_batch, m)?)?;
     Ok(())

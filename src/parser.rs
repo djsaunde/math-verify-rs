@@ -15,6 +15,7 @@ struct Parser<'a> {
     nodes: usize,
     budget: BudgetConfig,
     treat_as_complex: bool,
+    bound_vars: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -26,6 +27,7 @@ impl<'a> Parser<'a> {
             nodes: 0,
             budget,
             treat_as_complex,
+            bound_vars: Vec::new(),
         }
     }
 
@@ -479,9 +481,14 @@ impl<'a> Parser<'a> {
     /// Parse postfix `!`, `%`, `°`.
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary()?;
+        let mut chain_depth = 0usize;
         loop {
             match self.peek() {
                 Some(Token::Bang) => {
+                    chain_depth += 1;
+                    if self.depth + chain_depth > self.budget.max_depth {
+                        return Err(ParseError::BudgetExceeded("max_depth"));
+                    }
                     self.next();
                     self.bump_node()?;
                     expr = Expr::Func {
@@ -490,6 +497,10 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some(Token::Percent) => {
+                    chain_depth += 1;
+                    if self.depth + chain_depth > self.budget.max_depth {
+                        return Err(ParseError::BudgetExceeded("max_depth"));
+                    }
                     self.next();
                     self.bump_node()?;
                     expr = Expr::Percent(Box::new(expr));
@@ -565,7 +576,7 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Symbol(format!("{}_{}", s, base_str)));
                 }
                 self.bump_node()?;
-                parse_number_literal(&s)
+                parse_number_literal(&s, &self.budget)
             }
 
             Token::Text(t) => {
@@ -583,12 +594,18 @@ impl<'a> Parser<'a> {
 
             Token::Ident(name) => {
                 self.next();
+                // Bound variables (e.g. `\sum_{i=1}^3 i`) shadow mathematical constants like `i` and `e`!
+                let is_bound = self.bound_vars.iter().any(|v| v == &name);
                 // Constants `e` and `i`
-                if name == "e" && !matches!(self.peek(), Some(Token::Underscore | Token::LParen)) {
+                if !is_bound
+                    && name == "e"
+                    && !matches!(self.peek(), Some(Token::Underscore | Token::LParen))
+                {
                     self.bump_node()?;
                     return Ok(Expr::Const(MathConst::E));
                 }
-                if name == "i"
+                if !is_bound
+                    && name == "i"
                     && self.treat_as_complex
                     && !matches!(self.peek(), Some(Token::Underscore | Token::LParen))
                 {
@@ -816,8 +833,11 @@ impl<'a> Parser<'a> {
                                 rhs,
                             } = sub
                             {
-                                if let Expr::Symbol(v) = *lhs {
-                                    lower_var = v;
+                                match *lhs {
+                                    Expr::Symbol(v) => lower_var = v,
+                                    Expr::Const(MathConst::I) => lower_var = "i".to_string(),
+                                    Expr::Const(MathConst::E) => lower_var = "e".to_string(),
+                                    _ => {}
                                 }
                                 lower_expr = *rhs;
                             } else {
@@ -831,7 +851,10 @@ impl<'a> Parser<'a> {
                         _ => break,
                     }
                 }
-                let body = self.parse_mul()?;
+                self.bound_vars.push(lower_var.clone());
+                let body_res = self.parse_mul();
+                self.bound_vars.pop();
+                let body = body_res?;
                 self.bump_node()?;
                 if is_sum {
                     Ok(Expr::Sum {
@@ -932,7 +955,10 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                let body = self.parse_mul()?;
+                self.bound_vars.push(var.clone());
+                let body_res = self.parse_mul();
+                self.bound_vars.pop();
+                let body = body_res?;
                 self.bump_node()?;
                 Ok(Expr::Limit {
                     var,
@@ -1302,17 +1328,19 @@ impl<'a> Parser<'a> {
                         self.next();
                         None
                     } else {
-                        self.parse_relation().ok()
+                        Some(self.parse_relation()?)
                     }
                 } else {
                     None
                 };
-                // Skip any leftover tokens up to next RowSep or EndEnv
-                while let Some(t) = self.peek() {
-                    if matches!(t, Token::RowSep | Token::EndEnv(_)) {
-                        break;
+                // Verify we are at a branch boundary (RowSep or EndEnv), not leftover garbage
+                if let Some(t) = self.peek() {
+                    if !matches!(t, Token::RowSep | Token::EndEnv(_)) {
+                        return Err(ParseError::UnexpectedToken(format!(
+                            "unexpected token in cases condition: {:?}",
+                            t
+                        )));
                     }
-                    self.next();
                 }
                 branches.push((val, cond));
             }
@@ -1348,7 +1376,13 @@ impl<'a> Parser<'a> {
 
         while let Some(tok) = self.peek() {
             match tok {
-                Token::EndEnv(_) => {
+                Token::EndEnv(end_name) => {
+                    if end_name != env {
+                        return Err(ParseError::InvalidSyntax(format!(
+                            "mismatched environment: begin{{{}}} vs end{{{}}}",
+                            env, end_name
+                        )));
+                    }
                     self.next();
                     break;
                 }
@@ -1674,18 +1708,32 @@ fn invert_trig_func(kind: FuncKind) -> Option<FuncKind> {
     }
 }
 
-fn parse_number_literal(s: &str) -> Result<Expr, ParseError> {
-    if s.contains('.') {
+fn parse_number_literal(s: &str, budget: &BudgetConfig) -> Result<Expr, ParseError> {
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        if s.len() > 512 {
+            return Err(ParseError::BudgetExceeded("max_float_literal_len"));
+        }
         let f = s
             .parse::<f64>()
             .map_err(|_| ParseError::InvalidSyntax(format!("bad float: {}", s)))?;
+        if !f.is_finite() {
+            return Err(ParseError::InvalidSyntax(format!("non-finite float: {}", s)));
+        }
         Ok(Expr::Float(f, s.to_string()))
     } else {
         let stripped = s.trim_start_matches('0');
         let clean = if stripped.is_empty() { "0" } else { stripped };
+        // Guard BigInt bit budget (~3.322 bits per decimal digit)
+        let max_digits = (budget.max_bigint_bits as usize / 3).max(16);
+        if clean.len() > max_digits {
+            return Err(ParseError::BudgetExceeded("max_bigint_bits"));
+        }
         let bi = clean
             .parse::<BigInt>()
             .map_err(|_| ParseError::InvalidSyntax(format!("bad int: {}", s)))?;
+        if bi.bits() > budget.max_bigint_bits {
+            return Err(ParseError::BudgetExceeded("max_bigint_bits"));
+        }
         Ok(Expr::Int(bi))
     }
 }

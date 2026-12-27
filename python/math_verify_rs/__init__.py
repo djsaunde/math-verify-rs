@@ -11,10 +11,12 @@ from math_verify_rs._math_verify_rs import (
     MathExpr,
     NormalizationConfig,
     StringExtractionConfig,
+    TimeoutException,
     parse,
     parse_and_verify_batch,
     parse_batch,
     verify,
+    verify_batch,
 )
 
 logger = logging.getLogger(__name__)
@@ -22,10 +24,6 @@ logger = logging.getLogger(__name__)
 # Compatibility aliases matching `huggingface/Math-Verify`
 LatexNormalizationConfig = NormalizationConfig
 ExtractionTarget = Union[LatexExtractionConfig, ExprExtractionConfig, StringExtractionConfig]
-
-
-class TimeoutException(BaseException):
-    """Compatibility exception class matching `math_verify.errors.TimeoutException`."""
 
 
 def math_metric(
@@ -59,6 +57,9 @@ def math_metric(
             [str(pred) for ps in extracted_predictions for pred in ps],
         )
 
+        if not extracted_predictions:
+            return (0.0, str_preds)
+
         score = aggregation_function(
             [
                 1.0 if any(verify(gold, pred, float_rounding=precision) for gold in extracted_golds) else 0.0
@@ -73,6 +74,7 @@ def math_metric(
 __all__ = [
     "parse",
     "verify",
+    "verify_batch",
     "parse_batch",
     "parse_and_verify_batch",
     "math_metric",

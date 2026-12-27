@@ -302,8 +302,201 @@ impl Expr {
         }
     }
 
+    /// Recursively check whether this expression or any subexpression contains NaN or ComplexInfinity (`zoo`).
     pub fn contains_nan_or_zoo(&self) -> bool {
-        matches!(self, Expr::Const(MathConst::NaN) | Expr::Const(MathConst::ComplexInfinity))
+        self.contains_nan_or_zoo_depth(0)
+    }
+
+    fn contains_nan_or_zoo_depth(&self, depth: usize) -> bool {
+        if depth > 128 {
+            return true;
+        }
+        let d = depth + 1;
+        match self {
+            Expr::Const(MathConst::NaN | MathConst::ComplexInfinity) => true,
+            Expr::Float(f, _) => f.is_nan(),
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => {
+                a.contains_nan_or_zoo_depth(d)
+            }
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::Union(v)
+            | Expr::Intersection(v)
+            | Expr::And(v) => v.iter().any(|x| x.contains_nan_or_zoo_depth(d)),
+            Expr::Div(a, b)
+            | Expr::Pow(a, b)
+            | Expr::PlusMinus(a, b)
+            | Expr::SetDiff(a, b) => {
+                a.contains_nan_or_zoo_depth(d) || b.contains_nan_or_zoo_depth(d)
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                args.iter().any(|x| x.contains_nan_or_zoo_depth(d))
+            }
+            Expr::Interval { start, end, .. } => {
+                start.contains_nan_or_zoo_depth(d) || end.contains_nan_or_zoo_depth(d)
+            }
+            Expr::Relation { lhs, rhs, .. } => {
+                lhs.contains_nan_or_zoo_depth(d) || rhs.contains_nan_or_zoo_depth(d)
+            }
+            Expr::Matrix { data, .. } => data.iter().any(|x| x.contains_nan_or_zoo_depth(d)),
+            Expr::Sum {
+                lower, upper, body, ..
+            }
+            | Expr::Prod {
+                lower, upper, body, ..
+            } => {
+                lower.contains_nan_or_zoo_depth(d)
+                    || upper.contains_nan_or_zoo_depth(d)
+                    || body.contains_nan_or_zoo_depth(d)
+            }
+            Expr::Derivative { body, .. } => body.contains_nan_or_zoo_depth(d),
+            Expr::Integral {
+                lower, upper, body, ..
+            } => {
+                lower.as_ref().is_some_and(|l| l.contains_nan_or_zoo_depth(d))
+                    || upper.as_ref().is_some_and(|u| u.contains_nan_or_zoo_depth(d))
+                    || body.contains_nan_or_zoo_depth(d)
+            }
+            Expr::Limit { point, body, .. } => {
+                point.contains_nan_or_zoo_depth(d) || body.contains_nan_or_zoo_depth(d)
+            }
+            Expr::Piecewise(branches) => branches.iter().any(|(v, c)| {
+                v.contains_nan_or_zoo_depth(d)
+                    || c.as_ref().is_some_and(|x| x.contains_nan_or_zoo_depth(d))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Count AST nodes up to `cap` (used to prevent exponential symbolic matrix blowups).
+    pub fn node_count_capped(&self, cap: usize) -> usize {
+        let mut count = 0usize;
+        self.count_nodes_inner(&mut count, cap, 0);
+        count
+    }
+
+    fn count_nodes_inner(&self, count: &mut usize, cap: usize, depth: usize) {
+        if *count >= cap || depth > 128 {
+            *count = cap;
+            return;
+        }
+        *count += 1;
+        let d = depth + 1;
+        match self {
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => {
+                a.count_nodes_inner(count, cap, d);
+            }
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::Union(v)
+            | Expr::Intersection(v)
+            | Expr::And(v) => {
+                for x in v {
+                    x.count_nodes_inner(count, cap, d);
+                    if *count >= cap {
+                        return;
+                    }
+                }
+            }
+            Expr::Div(a, b)
+            | Expr::Pow(a, b)
+            | Expr::PlusMinus(a, b)
+            | Expr::SetDiff(a, b) => {
+                a.count_nodes_inner(count, cap, d);
+                b.count_nodes_inner(count, cap, d);
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                for x in args {
+                    x.count_nodes_inner(count, cap, d);
+                }
+            }
+            Expr::Interval { start, end, .. } => {
+                start.count_nodes_inner(count, cap, d);
+                end.count_nodes_inner(count, cap, d);
+            }
+            Expr::Relation { lhs, rhs, .. } => {
+                lhs.count_nodes_inner(count, cap, d);
+                rhs.count_nodes_inner(count, cap, d);
+            }
+            Expr::Matrix { data, .. } => {
+                for x in data {
+                    x.count_nodes_inner(count, cap, d);
+                    if *count >= cap {
+                        return;
+                    }
+                }
+            }
+            Expr::Sum {
+                lower, upper, body, ..
+            }
+            | Expr::Prod {
+                lower, upper, body, ..
+            } => {
+                lower.count_nodes_inner(count, cap, d);
+                upper.count_nodes_inner(count, cap, d);
+                body.count_nodes_inner(count, cap, d);
+            }
+            Expr::Derivative { body, .. } => body.count_nodes_inner(count, cap, d),
+            Expr::Integral {
+                lower, upper, body, ..
+            } => {
+                if let Some(l) = lower {
+                    l.count_nodes_inner(count, cap, d);
+                }
+                if let Some(u) = upper {
+                    u.count_nodes_inner(count, cap, d);
+                }
+                body.count_nodes_inner(count, cap, d);
+            }
+            Expr::Limit { point, body, .. } => {
+                point.count_nodes_inner(count, cap, d);
+                body.count_nodes_inner(count, cap, d);
+            }
+            Expr::Piecewise(branches) => {
+                for (v, c) in branches {
+                    v.count_nodes_inner(count, cap, d);
+                    if let Some(cond) = c {
+                        cond.count_nodes_inner(count, cap, d);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// True if the expression contains discontinuous step functions (`floor`, `ceil`, `sign`).
+    pub fn contains_discontinuous_step(&self) -> bool {
+        match self {
+            Expr::Func {
+                kind: FuncKind::Floor | FuncKind::Ceil | FuncKind::Sign,
+                ..
+            } => true,
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => {
+                a.contains_discontinuous_step()
+            }
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::And(v) => v.iter().any(|x| x.contains_discontinuous_step()),
+            Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) => {
+                a.contains_discontinuous_step() || b.contains_discontinuous_step()
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                args.iter().any(|x| x.contains_discontinuous_step())
+            }
+            Expr::Derivative { body, .. } | Expr::Integral { body, .. } => {
+                body.contains_discontinuous_step()
+            }
+            Expr::Sum { body, .. } | Expr::Prod { body, .. } | Expr::Limit { body, .. } => {
+                body.contains_discontinuous_step()
+            }
+            _ => false,
+        }
     }
 
     /// Collect all free variable names (excluding bound sum/prod/integral/limit variables).
@@ -495,10 +688,9 @@ impl Expr {
                 upper,
                 body,
             } => {
-                let mut inner = map.clone();
-                inner.remove(var);
+                let (new_var, inner) = capture_avoiding_binder(var, map, body);
                 Expr::Sum {
-                    var: var.clone(),
+                    var: new_var,
                     lower: Box::new(lower.substitute_symbols(map)),
                     upper: Box::new(upper.substitute_symbols(map)),
                     body: Box::new(body.substitute_symbols(&inner)),
@@ -510,10 +702,9 @@ impl Expr {
                 upper,
                 body,
             } => {
-                let mut inner = map.clone();
-                inner.remove(var);
+                let (new_var, inner) = capture_avoiding_binder(var, map, body);
                 Expr::Prod {
-                    var: var.clone(),
+                    var: new_var,
                     lower: Box::new(lower.substitute_symbols(map)),
                     upper: Box::new(upper.substitute_symbols(map)),
                     body: Box::new(body.substitute_symbols(&inner)),
@@ -525,12 +716,15 @@ impl Expr {
                 upper,
                 body,
             } => {
-                let mut inner = map.clone();
-                if let Some(v) = var {
-                    inner.remove(v);
-                }
+                let (new_var, inner) = match var {
+                    Some(v) => {
+                        let (nv, m) = capture_avoiding_binder(v, map, body);
+                        (Some(nv), m)
+                    }
+                    None => (None, map.clone()),
+                };
                 Expr::Integral {
-                    var: var.clone(),
+                    var: new_var,
                     lower: lower.as_ref().map(|l| Box::new(l.substitute_symbols(map))),
                     upper: upper.as_ref().map(|u| Box::new(u.substitute_symbols(map))),
                     body: Box::new(body.substitute_symbols(&inner)),
@@ -547,10 +741,9 @@ impl Expr {
                 dir,
                 body,
             } => {
-                let mut inner = map.clone();
-                inner.remove(var);
+                let (new_var, inner) = capture_avoiding_binder(var, map, body);
                 Expr::Limit {
-                    var: var.clone(),
+                    var: new_var,
                     point: Box::new(point.substitute_symbols(map)),
                     dir: *dir,
                     body: Box::new(body.substitute_symbols(&inner)),
@@ -814,4 +1007,36 @@ impl fmt::Display for Expr {
             }
         }
     }
+}
+
+/// Capture-avoiding binder renaming for `substitute_symbols`:
+/// if any replacement target in `map` collides with `var` (for a free var occurring in `body`),
+/// alpha-rename the bound variable `var` to a fresh name that does not collide with `map` or `body`.
+fn capture_avoiding_binder(
+    var: &str,
+    map: &std::collections::HashMap<String, String>,
+    body: &Expr,
+) -> (String, std::collections::HashMap<String, String>) {
+    let mut inner = map.clone();
+    inner.remove(var);
+    let body_free = body.free_symbols();
+    let would_capture = inner
+        .iter()
+        .any(|(src, dst)| dst == var && body_free.contains(src));
+    if !would_capture {
+        return (var.to_string(), inner);
+    }
+    let mut counter = 0usize;
+    let fresh = loop {
+        let cand = format!("__bv_{}_{}", var, counter);
+        if !body_free.contains(&cand)
+            && !map.values().any(|v| v == &cand)
+            && !map.contains_key(&cand)
+        {
+            break cand;
+        }
+        counter += 1;
+    };
+    inner.insert(var.to_string(), fresh.clone());
+    (fresh, inner)
 }
