@@ -9,6 +9,7 @@ from math_verify_rs import (
     TimeoutException,
     math_metric,
     parse,
+    parse_batch,
     verify,
     verify_batch,
 )
@@ -323,5 +324,120 @@ def test_astra_round3_frontend_and_math_regressions():
     # Pass B #15: non-strict bijection preserves positional tuple matching
     assert verify(L("(x, y, z)"), L("(c, b, a)"), strict=False) is True
     assert verify(L("(x, x)"), L("(a, b)"), strict=False) is False
+
+
+def test_astra_round4_panics_and_frontend_corruption():
+    # P0-01: UTF-8 slicing panic on emoji before tail expr with `**`
+    assert verify(L("8"), parse("🙂$1$ 2**3")) is True
+    # P0-02: overlapping inline bracket spans panic
+    res = parse(" [1] [2] ")
+    assert len(res) >= 1
+    # P0-03: oversized timeout raises ValueError instead of Instant::add panic
+    with pytest.raises(ValueError):
+        parse("1", parsing_timeout=2**63 - 1)
+    with pytest.raises(ValueError):
+        verify(1, 1, timeout_seconds=2**63 - 1)
+    # P0-04: `\text{OR}` / `\text{AND}` must NOT merge into thousands-separated integer 1234
+    assert verify(L("1234"), parse(r"$1\text{OR}234$")) is False
+    assert verify(L("1, 234"), parse(r"$1\text{OR}234$")) is True
+    assert verify(L("1, 234"), parse(r"$1\text{AND}234$")) is True
+    # P0-05: `2\mathrm{i}` / `2\text{i}` must preserve imaginary unit `i`
+    assert verify(L("2"), parse(r"$2\mathrm{i}$")) is False
+    assert verify(L("2i"), parse(r"$2\mathrm{i}$")) is True
+    assert verify(L("2i"), parse(r"$2\text{i}$")) is True
+    # P0-06: `1+2,345` must NOT truncate to 1+2=3
+    assert verify(L("3"), parse("1+2,345")) is False
+    assert verify(L("2346"), parse("1+2,345")) is True
+    # P0-07 & P1-25: align rows with trailing tokens or `\\y`
+    assert verify(L("x=1"), parse(r"$\begin{align}x&=1,2\end{align}$")) is False
+    assert parse(r"$\begin{align}x&=1\\y&=2\end{align}$", fallback_mode="no_fallback") != []
+    # P0-08: multi-digit Unicode superscripts
+    assert verify(L("4096"), parse("$2¹²$", fallback_mode="no_fallback")) is True
+    # P1-13: GSM8K fast path honors extraction_config
+    assert parse("#### 42", extraction_config=[]) == []
+    # P1-17: >6 connected LaTeX atoms not truncated
+    assert verify(L("1,2,3,4,5,6,7"), parse("$1$ and $2$ and $3$ and $4$ and $5$ and $6$ and $7$")) is True
+    # P1-28: mathematical prime `f'(x)` preserved
+    assert V("f'(x)", "f(x)") is False
+    assert V("f'(x)", "f'(x)") is True
+    # P1-21, P1-22, P1-23, P1-24, P1-29, P1-30, P1-31, P1-34, P1-42, P1-43, P1-44
+    assert V(r"\frac\pi2", r"\frac{\pi}{2}") is True
+    assert V(r"\frac x y", r"\frac{x}{y}") is True
+    assert V(r"\sqrt\frac{1}{2}", r"\frac{1}{\sqrt{2}}") is True
+    assert V(r"\sqrt(1+(2))", r"\sqrt{3}") is True
+    assert V("5 cm  2", "5") is True
+    assert V(r"5\text{cm}^{2}", "5") is True
+    assert V(r"\lim_{\theta\to 0}\theta", "0") is True
+    assert V(r"\frac{d}{dx}|x|", r"\frac{x}{|x|}") is True
+    assert V(r"\lbrack 1,234\rbrack", "[1, 234]") is True
+    assert V(r"2\frac{3}{2}", "3") is True
+    assert V(r"2\phantom{3}", "2") is True
+    # P1-48, P1-50, P2-02: Python binding safety
+    class WrongInt(int):
+        def __str__(self):
+            return "99"
+    assert verify(WrongInt(1), 99) is False
+    assert verify(WrongInt(1), 1) is True
+    with pytest.raises(TypeError):
+        parse_batch("123")
+
+
+def test_astra_round4_math_soundness_p0s():
+    # Equations & chains
+    assert V("x=2", "x=1=2") is False
+    assert V("1", "x-x=1") is False
+    assert V("42", r"\frac{1}{0}=42") is False
+    assert V("2", r"\sqrt{-1}=2") is False
+    assert V("5", "e=5") is False
+    assert V("5", "i=5") is False
+    assert V("|x|=1", r"\{1\}") is False
+    assert V("|x|=1", r"\{-1,1\}") is True
+    assert verify(L(r"\{1\}"), L("2x=2"), allow_set_relation_comp=True) is True
+    assert verify(L(r"\{2\}"), L("2x=2"), allow_set_relation_comp=True) is False
+    assert V(r"\{2\}", r"\{x=1=2\}") is False
+    assert V("f(x)=0", "f(-x)=0") is False
+    assert V("0<f(x)<1", "0<g(x)<1") is False
+    assert V("x=10000000000", "x+1=10000000000") is False
+    assert V("1=1", r"0=\frac{1}{10^{13}}") is False
+    assert V("x>0", r"\frac{x}{10^{13}}>0") is True
+    # Non-strict renaming & unordered sets
+    assert verify(L(r"\text{odd}"), L(r"\text{even}"), strict=False) is False
+    assert verify(L(r"\{(x,1),(y,2)\}"), L(r"\{(y,2),(x,1)\}"), strict=False) is True
+    # Exact BigRational interval endpoints at 2^53
+    assert V("[9007199254740992, 9007199254740993]", r"\{9007199254740992\}") is False
+    assert V(
+        r"[0, 9007199254740992] \cup [9007199254740993, 9007199254740994]",
+        "[0, 9007199254740994]",
+    ) is False
+    assert V("9007199254740992 < x < 9007199254740993", r"\emptyset") is False
+    assert V("[0,1]", r"[0,1) \cup \{1\}") is True
+    assert V(r"\{1,2\}", r"[1,1] \cup [2,2]") is True
+    assert V("[x,x]", r"\{x\}") is True
+    # Probing, complex, Gamma, underflow, limits, derivatives, matrices
+    assert V("x", "|x+5|-5") is False
+    assert V("0", r"\max(0, x-5)") is False
+    assert V("x=0", r"\text{Re}(x)=0") is False
+    assert V(r"|\text{Im}(x)+\text{Im}(y)|", r"|\text{Im}(x)|+|\text{Im}(y)|") is False
+    assert V("0", r"\int_0^{\text{Im}(x)} 1\,dt") is False
+    assert V("n*i", r"\sum_{k=1}^{n} i") is True
+    assert V("1.0", "i*(-i)") is True
+    assert V("x", r"|x| + \sum_{x=1}^{1}\sum_{k=1}^{x} 0") is False
+    assert V("0", r"\exp(-800)\exp(400)\exp(400)") is False
+    assert V("1", r"\exp(-800)\exp(400)\exp(400)") is True
+    assert V("10000000000000000.0", r"\max(10000000000000002, 0)") is False
+    assert V("1", r"\frac{\Gamma(-1)}{\Gamma(-1)}") is False
+    assert V("0", r"10^{308}\Gamma(-171.5)") is False
+    assert V("0", r"\lim_{x\to 0}\frac{1-\cos(x)}{x^2}") is False
+    assert V(r"\frac{1}{2}", r"\lim_{x\to 0}\frac{1-\cos(x)}{x^2}") is True
+    assert V("0", r"\lim_{x\to 0}\frac{\text{sign}(x)}{100000}") is False
+    assert V(r"\infty", r"\lim_{x\to\infty} 10^{308}") is False
+    assert V("0", r"\frac{d}{dx}\left(\frac{x}{10^{200}}\cdot 10^{200}\right)") is False
+    assert V("1", r"\frac{d}{dx}\left(\frac{x}{10^{200}}\cdot 10^{200}\right)") is True
+    assert V("0", r"\sum_{x=0}^{0}\frac{d}{dx}\max(x,-x)") is False
+    assert V(r"\frac{3500}{3}", r"\sum_{x=0}^{0}\frac{d^2}{dx^2}|x|") is False
+    assert V(r"\int 1\,dx", r"x \bmod 10") is False
+    assert V("x=0", r"x + 0 \cdot \lim_{t\to\infty} t = 0") is False
+    assert V("1", r"\det\begin{pmatrix}1\end{pmatrix}") is True
+
 
 

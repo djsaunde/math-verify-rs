@@ -202,3 +202,116 @@ fn test_astra_round3_direct_ast_and_normalizer_regressions() {
     assert!(imp_int.free_symbols().is_empty());
     assert!(expr_eq(&Expr::Float(0.5, "0.5".into()), &imp_int, &vcfg, 0));
 }
+
+#[test]
+fn test_astra_round4_panics_budgets_and_soundness() {
+    use crate::ast::{Expr, FuncKind, MathConst, RelOp};
+    use crate::config::EvalBudget;
+    use crate::simplify::simplify_basic;
+    use crate::verifier::expr_eq;
+
+    let bcfg = BudgetConfig::default();
+    let vcfg = VerifyConfig::default();
+
+    // P0-71: malformed Matrix must NOT panic in det/trace/rank/add
+    let bad_m = Expr::Matrix {
+        rows: 1,
+        cols: 1,
+        data: vec![],
+    };
+    let _ = simplify_basic(Expr::Func { kind: FuncKind::Det, args: vec![bad_m.clone()] }, &bcfg);
+    let _ = simplify_basic(Expr::Func { kind: FuncKind::Trace, args: vec![bad_m.clone()] }, &bcfg);
+    let _ = simplify_basic(Expr::Func { kind: FuncKind::Rank, args: vec![bad_m.clone()] }, &bcfg);
+    assert!(!expr_eq(
+        &Expr::Matrix { rows: 1, cols: 1, data: vec![Expr::int(1)] },
+        &Expr::Add(vec![Expr::Matrix { rows: 1, cols: 1, data: vec![Expr::int(1)] }, bad_m]),
+        &vcfg,
+        0
+    ));
+
+    // P0-73: deeply nested implicit integrals must resolve in O(n), not O(2^n)!
+    let mut nested = Expr::Symbol("x".into());
+    for _ in 0..40 {
+        nested = Expr::Integral {
+            var: None,
+            lower: Some(Box::new(Expr::int(0))),
+            upper: Some(Box::new(Expr::int(1))),
+            body: Box::new(nested),
+        };
+    }
+    let t0 = std::time::Instant::now();
+    assert!(nested.free_symbols().is_empty());
+    assert!(t0.elapsed().as_millis() < 50);
+
+    // P0-74: nested symbolic 3x3 determinant must stay bounded
+    let mut det_expr = Expr::Symbol("x".into());
+    for _ in 0..20 {
+        det_expr = Expr::Func {
+            kind: FuncKind::Det,
+            args: vec![Expr::Matrix {
+                rows: 3,
+                cols: 3,
+                data: vec![
+                    Expr::int(1), Expr::int(1), Expr::int(1),
+                    det_expr, Expr::int(1), Expr::int(1),
+                    Expr::int(1), Expr::int(1), Expr::int(1),
+                ],
+            }],
+        };
+    }
+    let t1 = std::time::Instant::now();
+    let _ = simplify_basic(det_expr, &bcfg);
+    assert!(t1.elapsed().as_millis() < 200);
+
+    // P1-02: EvalBudget immediately honors already-expired deadline
+    let mut eb = EvalBudget::from_config(&bcfg, Some(std::time::Instant::now()));
+    assert!(!eb.tick());
+
+    // P0-02 (Pass B): independent equation systems are NOT equality chains
+    let sys1 = Expr::And(vec![
+        Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::int(1)) },
+        Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("y".into())), rhs: Box::new(Expr::int(2)) },
+    ]);
+    let sys2 = Expr::And(vec![
+        Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::int(1)) },
+        Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("z".into())), rhs: Box::new(Expr::int(2)) },
+    ]);
+    assert!(!expr_eq(&sys1, &sys2, &vcfg, 0));
+
+    // P0-69: identical raw Div(1, 0) rejected
+    let raw_div0 = Expr::Div(Box::new(Expr::int(1)), Box::new(Expr::int(0)));
+    assert!(!expr_eq(&raw_div0, &raw_div0, &vcfg, 0));
+
+    // P0-67 & P0-68: unevaluated matrix power^0 != 1, and noncommutative A^17 * B^17 != B^17 * A^17
+    let i2 = Expr::Matrix {
+        rows: 2,
+        cols: 2,
+        data: vec![Expr::int(1), Expr::int(0), Expr::int(0), Expr::int(1)],
+    };
+    let pow0 = Expr::Pow(
+        Box::new(Expr::Pow(Box::new(i2), Box::new(Expr::int(17)))),
+        Box::new(Expr::int(0)),
+    );
+    assert_ne!(simplify_basic(pow0, &bcfg), Expr::one());
+
+    // P0-41: huge opposite complex numbers must NOT compare equal via inf <= inf
+    let scale = Expr::Pow(Box::new(Expr::int(10)), Box::new(Expr::int(307)));
+    let c_pos = Expr::Mul(vec![
+        Expr::Add(vec![Expr::int(15), Expr::Mul(vec![Expr::int(15), Expr::Const(MathConst::I)])]),
+        scale.clone(),
+    ]);
+    let c_neg = Expr::Neg(Box::new(c_pos.clone()));
+    assert!(!expr_eq(&c_pos, &c_neg, &vcfg, 0));
+
+    // P1-79: exhausted eval budget must NOT fail open on `sin(0) = 1` vs `1`
+    let tiny_cfg = VerifyConfig {
+        budget: BudgetConfig { max_eval_steps: 1, ..bcfg },
+        ..vcfg
+    };
+    let sin0_eq_1 = Expr::Relation {
+        op: RelOp::Eq,
+        lhs: Box::new(Expr::Func { kind: FuncKind::Sin, args: vec![Expr::int(0)] }),
+        rhs: Box::new(Expr::int(1)),
+    };
+    assert!(!expr_eq(&Expr::int(1), &sin0_eq_1, &tiny_cfg, 0));
+}

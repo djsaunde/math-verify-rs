@@ -18,7 +18,7 @@ pub fn simplify_basic(expr: Expr, budget: &BudgetConfig) -> Expr {
 }
 
 fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut usize) -> Expr {
-    if depth > budget.max_depth || *steps > budget.max_rewrite_steps {
+    if depth > budget.max_depth || *steps >= budget.max_rewrite_steps {
         return expr;
     }
     *steps += 1;
@@ -141,10 +141,12 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                 }
             }
 
-            // Preserve matrix multiplication order (non-commutative!)
-            if flat.iter().any(|e| matches!(e, Expr::Matrix { .. })) {
-                if let Some(m) = mul_with_matrices(&flat, budget, d, steps) {
-                    return m;
+            // Preserve matrix multiplication order (non-commutative, including unevaluated `A^17 * B^17`!)
+            if flat.iter().any(|e| e.is_matrix_valued()) {
+                if flat.iter().any(|e| matches!(e, Expr::Matrix { .. })) {
+                    if let Some(m) = mul_with_matrices(&flat, budget, d, steps) {
+                        return m;
+                    }
                 }
                 return Expr::Mul(flat);
             }
@@ -275,6 +277,7 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                 }
                 if e.is_zero()
                     && !a.is_zero()
+                    && !a.is_matrix_valued()
                     && !matches!(
                         a,
                         Expr::Const(
@@ -297,8 +300,15 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
         Expr::Transpose(m) => {
             let m = simplify_inner(*m, budget, d, steps);
             if let Expr::Matrix { rows, cols, data } = m {
-                if rows.checked_mul(cols) != Some(data.len()) {
+                if rows.checked_mul(cols) != Some(data.len()) || rows > 64 || cols > 64 {
                     return Expr::Transpose(Box::new(Expr::Matrix { rows, cols, data }));
+                }
+                if rows == 0 || cols == 0 {
+                    return Expr::Matrix {
+                        rows: cols,
+                        cols: rows,
+                        data: Vec::new(),
+                    };
                 }
                 let mut tdata = Vec::with_capacity(rows * cols);
                 for c in 0..cols {
@@ -328,7 +338,7 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             }
             if kind == FuncKind::Det && args.len() == 1 {
                 if let Expr::Matrix { rows, cols, data } = &args[0] {
-                    if *rows == *cols {
+                    if *rows == *cols && rows.checked_mul(*cols) == Some(data.len()) {
                         if let Some(det) = det_matrix(*rows, data, budget, d, steps) {
                             return det;
                         }
@@ -337,16 +347,19 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             }
             if kind == FuncKind::Trace && args.len() == 1 {
                 if let Expr::Matrix { rows, cols, data } = &args[0] {
-                    if *rows == *cols {
-                        let diag: Vec<Expr> = (0..*rows).map(|i| data[i * (*cols) + i].clone()).collect();
+                    if *rows == *cols && rows.checked_mul(*cols) == Some(data.len()) && *rows <= 64 {
+                        let diag: Vec<Expr> =
+                            (0..*rows).map(|i| data[i * (*cols) + i].clone()).collect();
                         return simplify_inner(Expr::Add(diag), budget, d, steps);
                     }
                 }
             }
             if kind == FuncKind::Rank && args.len() == 1 {
                 if let Expr::Matrix { rows, cols, data } = &args[0] {
-                    if let Some(rk) = rank_matrix_exact(*rows, *cols, data, budget) {
-                        return Expr::int(rk as i64);
+                    if rows.checked_mul(*cols) == Some(data.len()) {
+                        if let Some(rk) = rank_matrix_exact(*rows, *cols, data, budget) {
+                            return Expr::int(rk as i64);
+                        }
                     }
                 }
             }
@@ -499,12 +512,12 @@ fn add_matrices(
     d: usize,
     steps: &mut usize,
 ) -> Option<Expr> {
-    let (rows, cols) = match &terms[0] {
-        Expr::Matrix { rows, cols, .. } => (*rows, *cols),
-        _ => return None,
-    };
-    let mut acc: Vec<Expr> = match &terms[0] {
-        Expr::Matrix { data, .. } => data.clone(),
+    let (rows, cols, mut acc) = match &terms[0] {
+        Expr::Matrix { rows, cols, data }
+            if *rows <= 64 && *cols <= 64 && rows.checked_mul(*cols) == Some(data.len()) =>
+        {
+            (*rows, *cols, data.clone())
+        }
         _ => return None,
     };
     for term in &terms[1..] {
@@ -513,7 +526,7 @@ fn add_matrices(
                 rows: r,
                 cols: c,
                 data,
-            } if *r == rows && *c == cols => {
+            } if *r == rows && *c == cols && r.checked_mul(*c) == Some(data.len()) => {
                 for (a, b) in acc.iter_mut().zip(data.iter()) {
                     *a = simplify_inner(Expr::Add(vec![a.clone(), b.clone()]), budget, d, steps);
                 }
@@ -554,11 +567,21 @@ fn mul_with_matrices(
                 },
             ) => {
                 if c1 != r2
+                    || r1 > 64
+                    || c1 > 64
+                    || c2 > 64
                     || r1.checked_mul(c1) != Some(d1.len())
                     || r2.checked_mul(c2) != Some(d2.len())
                     || r1.checked_mul(c2).is_none_or(|cells| cells > 256)
                 {
                     return None;
+                }
+                if r1 == 0 || c2 == 0 {
+                    return Some(Expr::Matrix {
+                        rows: r1,
+                        cols: c2,
+                        data: Vec::new(),
+                    });
                 }
                 // Guard against exponential symbolic AST blowup across chained matrix products (P0-08)
                 let est_nodes: usize = d1
@@ -670,7 +693,7 @@ fn det_matrix(
     d: usize,
     steps: &mut usize,
 ) -> Option<Expr> {
-    if n == 0 || n > 12 {
+    if n == 0 || n > 12 || n.checked_mul(n) != Some(data.len()) || *steps >= budget.max_rewrite_steps {
         return None;
     }
     if n == 1 {
@@ -716,17 +739,34 @@ fn det_matrix(
         return Some(rational_to_expr(det));
     }
 
-    // Symbolic 2x2 and 3x3 cofactor expansion
+    // Symbolic 2x2 and 3x3 cofactor expansion (node-budgeted to prevent exponential blowup!)
+    let max_det_nodes = budget.max_ast_nodes;
+    let total_input_nodes: usize = data.iter().map(|e| e.node_count_capped(max_det_nodes)).sum();
+    if total_input_nodes.saturating_mul(n) > max_det_nodes {
+        return None;
+    }
     if n == 2 {
+        if *steps >= budget.max_rewrite_steps {
+            return None;
+        }
         let expr = Expr::Add(vec![
             Expr::Mul(vec![data[0].clone(), data[3].clone()]),
             Expr::Neg(Box::new(Expr::Mul(vec![data[1].clone(), data[2].clone()]))),
         ]);
-        return Some(simplify_inner(expr, budget, d, steps));
+        let res = simplify_inner(expr, budget, d, steps);
+        return if res.node_count_capped(max_det_nodes) <= max_det_nodes {
+            Some(res)
+        } else {
+            None
+        };
     }
     if n == 3 {
         let mut terms = Vec::with_capacity(3);
+        let mut out_nodes = 0usize;
         for c in 0..3 {
+            if *steps >= budget.max_rewrite_steps {
+                return None;
+            }
             let mut minor = Vec::with_capacity(4);
             for r in 1..3 {
                 for k in 0..3 {
@@ -736,19 +776,33 @@ fn det_matrix(
                 }
             }
             let mdet = det_matrix(2, &minor, budget, d + 1, steps)?;
+            out_nodes = out_nodes
+                .saturating_add(data[c].node_count_capped(max_det_nodes))
+                .saturating_add(mdet.node_count_capped(max_det_nodes));
+            if out_nodes > max_det_nodes {
+                return None;
+            }
             let term = Expr::Mul(vec![data[c].clone(), mdet]);
             terms.push(if c % 2 == 1 { Expr::Neg(Box::new(term)) } else { term });
         }
-        return Some(simplify_inner(Expr::Add(terms), budget, d, steps));
+        let res = simplify_inner(Expr::Add(terms), budget, d, steps);
+        return if res.node_count_capped(max_det_nodes) <= max_det_nodes {
+            Some(res)
+        } else {
+            None
+        };
     }
     None
 }
 
 /// Exact Gauss-Jordan inverse for square rational matrices up to 10x10.
 fn invert_matrix_exact(n: usize, data: &[Expr], budget: &BudgetConfig) -> Option<Expr> {
-    if n == 0 || n > 10 {
+    if n == 0 || n > 10 || n.checked_mul(n) != Some(data.len()) {
         return None;
     }
+    let within_bits = |r: &BigRational| -> bool {
+        r.numer().bits() <= budget.max_bigint_bits && r.denom().bits() <= budget.max_bigint_bits
+    };
     let rats: Vec<BigRational> = data
         .iter()
         .map(|e| eval_exact_rational(e, budget, 0))
@@ -772,6 +826,9 @@ fn invert_matrix_exact(n: usize, data: &[Expr], budget: &BudgetConfig) -> Option
         let piv = aug[col * (2 * n) + col].clone();
         for k in 0..(2 * n) {
             aug[col * (2 * n) + k] /= &piv;
+            if !within_bits(&aug[col * (2 * n) + k]) {
+                return None;
+            }
         }
         for r in 0..n {
             if r == col {
@@ -784,7 +841,7 @@ fn invert_matrix_exact(n: usize, data: &[Expr], budget: &BudgetConfig) -> Option
             for k in 0..(2 * n) {
                 let sub = &factor * &aug[col * (2 * n) + k];
                 aug[r * (2 * n) + k] -= sub;
-                if aug[r * (2 * n) + k].numer().bits() > budget.max_bigint_bits {
+                if !within_bits(&aug[r * (2 * n) + k]) {
                     return None;
                 }
             }
@@ -794,7 +851,11 @@ fn invert_matrix_exact(n: usize, data: &[Expr], budget: &BudgetConfig) -> Option
     let mut inv_data = Vec::with_capacity(n * n);
     for r in 0..n {
         for c in 0..n {
-            inv_data.push(rational_to_expr(aug[r * (2 * n) + n + c].clone()));
+            let cell = &aug[r * (2 * n) + n + c];
+            if !within_bits(cell) {
+                return None;
+            }
+            inv_data.push(rational_to_expr(cell.clone()));
         }
     }
     Some(Expr::Matrix {
@@ -806,7 +867,7 @@ fn invert_matrix_exact(n: usize, data: &[Expr], budget: &BudgetConfig) -> Option
 
 /// Exact rank via row reduction for rational matrices up to 12x12.
 fn rank_matrix_exact(rows: usize, cols: usize, data: &[Expr], budget: &BudgetConfig) -> Option<usize> {
-    if rows == 0 || cols == 0 || rows > 12 || cols > 12 {
+    if rows == 0 || cols == 0 || rows > 12 || cols > 12 || rows.checked_mul(cols) != Some(data.len()) {
         return None;
     }
     let mut m: Vec<BigRational> = data
@@ -881,11 +942,119 @@ fn power_matrix(
     Some(result)
 }
 
-/// Real interval with numeric bounds for exact set intersection/union normalization.
+/// Exact or finite real endpoint for interval algebra (never rounds distinct `BigRational`s into one `f64`!).
+#[derive(Debug, Clone)]
+pub enum Endpoint {
+    NegInf,
+    Exact(BigRational),
+    Approx(f64),
+    PosInf,
+}
+
+impl Endpoint {
+    fn is_finite(&self) -> bool {
+        matches!(self, Endpoint::Exact(_) | Endpoint::Approx(_))
+    }
+
+    fn is_zero(&self) -> bool {
+        match self {
+            Endpoint::Exact(r) => r.is_zero(),
+            Endpoint::Approx(f) => *f == 0.0,
+            _ => false,
+        }
+    }
+
+    fn is_negative(&self) -> bool {
+        match self {
+            Endpoint::NegInf => true,
+            Endpoint::Exact(r) => r.is_negative(),
+            Endpoint::Approx(f) => *f < 0.0,
+            Endpoint::PosInf => false,
+        }
+    }
+
+    fn neg(&self) -> Endpoint {
+        match self {
+            Endpoint::NegInf => Endpoint::PosInf,
+            Endpoint::PosInf => Endpoint::NegInf,
+            Endpoint::Exact(r) => Endpoint::Exact(-r),
+            Endpoint::Approx(f) => Endpoint::Approx(-f),
+        }
+    }
+
+    fn cmp_exact(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Endpoint::NegInf, Endpoint::NegInf) | (Endpoint::PosInf, Endpoint::PosInf) => {
+                Some(Ordering::Equal)
+            }
+            (Endpoint::NegInf, _) | (_, Endpoint::PosInf) => Some(Ordering::Less),
+            (Endpoint::PosInf, _) | (_, Endpoint::NegInf) => Some(Ordering::Greater),
+            (Endpoint::Exact(a), Endpoint::Exact(b)) => Some(a.cmp(b)),
+            (Endpoint::Approx(a), Endpoint::Approx(b)) => a.partial_cmp(b),
+            (Endpoint::Exact(r), Endpoint::Approx(f)) => {
+                if !f.is_finite() {
+                    return None;
+                }
+                if let Some(rf) = f64_to_exact_rational(*f) {
+                    Some(r.cmp(&rf))
+                } else {
+                    r.to_f64()?.partial_cmp(f)
+                }
+            }
+            (Endpoint::Approx(f), Endpoint::Exact(r)) => {
+                if !f.is_finite() {
+                    return None;
+                }
+                if let Some(rf) = f64_to_exact_rational(*f) {
+                    Some(rf.cmp(r))
+                } else {
+                    f.partial_cmp(&r.to_f64()?)
+                }
+            }
+        }
+    }
+}
+
+fn f64_to_exact_rational(f: f64) -> Option<BigRational> {
+    if !f.is_finite() {
+        return None;
+    }
+    if f == 0.0 {
+        return Some(BigRational::zero());
+    }
+    let bits = f.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mantissa, exp) = if exp_bits == 0 {
+        (frac, -1022 - 52)
+    } else {
+        (frac | (1u64 << 52), exp_bits - 1023 - 52)
+    };
+    let mut num = BigInt::from(mantissa);
+    if neg {
+        num = -num;
+    }
+    if exp >= 0 {
+        if exp > 2048 {
+            return None;
+        }
+        Some(BigRational::from_integer(num << (exp as usize)))
+    } else {
+        let shift = (-exp) as usize;
+        if shift > 2048 {
+            return None;
+        }
+        Some(BigRational::new(num, BigInt::from(1u8) << shift))
+    }
+}
+
+/// Real interval with exact/numeric bounds for sound set intersection/union normalization.
 #[derive(Debug, Clone)]
 pub struct NumInterval {
-    pub start: f64,
-    pub end: f64,
+    pub start: Endpoint,
+    pub end: Endpoint,
     pub left_open: bool,
     pub right_open: bool,
     pub start_expr: Expr,
@@ -893,33 +1062,52 @@ pub struct NumInterval {
 }
 
 impl NumInterval {
+    fn full_line() -> Self {
+        Self {
+            start: Endpoint::NegInf,
+            end: Endpoint::PosInf,
+            left_open: true,
+            right_open: true,
+            start_expr: Expr::Const(MathConst::NegInfinity),
+            end_expr: Expr::Const(MathConst::Infinity),
+        }
+    }
+
     fn is_empty(&self) -> bool {
-        self.start > self.end || (self.start == self.end && (self.left_open || self.right_open))
+        match self.start.cmp_exact(&self.end) {
+            Some(std::cmp::Ordering::Greater) => true,
+            Some(std::cmp::Ordering::Equal) => self.left_open || self.right_open,
+            _ => false,
+        }
+    }
+
+    fn is_singleton(&self) -> bool {
+        !self.left_open
+            && !self.right_open
+            && self.start.is_finite()
+            && self.start.cmp_exact(&self.end) == Some(std::cmp::Ordering::Equal)
     }
 
     fn intersect(&self, other: &NumInterval) -> Option<NumInterval> {
-        let (start, left_open, start_expr) = if self.start > other.start {
-            (self.start, self.left_open, self.start_expr.clone())
-        } else if other.start > self.start {
-            (other.start, other.left_open, other.start_expr.clone())
-        } else {
-            (
-                self.start,
+        use std::cmp::Ordering;
+        let (start, left_open, start_expr) = match self.start.cmp_exact(&other.start)? {
+            Ordering::Greater => (self.start.clone(), self.left_open, self.start_expr.clone()),
+            Ordering::Less => (other.start.clone(), other.left_open, other.start_expr.clone()),
+            Ordering::Equal => (
+                self.start.clone(),
                 self.left_open || other.left_open,
                 self.start_expr.clone(),
-            )
+            ),
         };
 
-        let (end, right_open, end_expr) = if self.end < other.end {
-            (self.end, self.right_open, self.end_expr.clone())
-        } else if other.end < self.end {
-            (other.end, other.right_open, other.end_expr.clone())
-        } else {
-            (
-                self.end,
+        let (end, right_open, end_expr) = match self.end.cmp_exact(&other.end)? {
+            Ordering::Less => (self.end.clone(), self.right_open, self.end_expr.clone()),
+            Ordering::Greater => (other.end.clone(), other.right_open, other.end_expr.clone()),
+            Ordering::Equal => (
+                self.end.clone(),
                 self.right_open || other.right_open,
                 self.end_expr.clone(),
-            )
+            ),
         };
 
         let res = NumInterval {
@@ -937,12 +1125,8 @@ impl NumInterval {
         if self.is_empty() {
             return Expr::EmptySet;
         }
-        // Canonicalize closed degenerate singleton `[a, a]` to `FiniteSet([a])` so `2x = 2 == {1}`!
-        if !self.left_open
-            && !self.right_open
-            && self.start == self.end
-            && self.start.is_finite()
-        {
+        // Canonicalize closed degenerate singleton `[a, a]` to `FiniteSet([a])` only on exact equality!
+        if self.is_singleton() {
             return Expr::FiniteSet(vec![self.start_expr.clone()]);
         }
         Expr::Interval {
@@ -954,36 +1138,64 @@ impl NumInterval {
     }
 }
 
-fn eval_interval_endpoint(e: &Expr) -> Option<f64> {
+fn eval_interval_endpoint(e: &Expr, budget: &BudgetConfig) -> Option<Endpoint> {
     match e {
-        Expr::Const(MathConst::Infinity) => Some(f64::INFINITY),
-        Expr::Const(MathConst::NegInfinity) => Some(f64::NEG_INFINITY),
+        Expr::Const(MathConst::Infinity) => Some(Endpoint::PosInf),
+        Expr::Const(MathConst::NegInfinity) => Some(Endpoint::NegInf),
         Expr::Neg(inner) if matches!(inner.as_ref(), Expr::Const(MathConst::Infinity)) => {
-            Some(f64::NEG_INFINITY)
+            Some(Endpoint::NegInf)
         }
         Expr::Neg(inner) if matches!(inner.as_ref(), Expr::Const(MathConst::NegInfinity)) => {
-            Some(f64::INFINITY)
+            Some(Endpoint::PosInf)
         }
-        _ => eval_real_const(e),
+        _ => {
+            if let Some(r) = eval_exact_rational(e, budget, 0) {
+                return Some(Endpoint::Exact(r));
+            }
+            let f = eval_real_const(e)?;
+            if f.is_finite() {
+                Some(Endpoint::Approx(f))
+            } else {
+                None
+            }
+        }
     }
 }
 
-fn collect_interval_leaves(expr: &Expr, out: &mut Vec<NumInterval>) -> bool {
+fn collect_interval_leaves(expr: &Expr, budget: &BudgetConfig, out: &mut Vec<NumInterval>) -> bool {
     match expr {
         Expr::EmptySet => true,
+        Expr::FiniteSet(elems) => {
+            for e in elems {
+                let Some(ep) = eval_interval_endpoint(e, budget) else {
+                    return false;
+                };
+                if !ep.is_finite() {
+                    return false;
+                }
+                out.push(NumInterval {
+                    start: ep.clone(),
+                    end: ep,
+                    left_open: false,
+                    right_open: false,
+                    start_expr: e.clone(),
+                    end_expr: e.clone(),
+                });
+            }
+            true
+        }
         Expr::Interval {
             start,
             end,
             left_open,
             right_open,
         } => {
-            let (Some(s), Some(e)) = (eval_interval_endpoint(start), eval_interval_endpoint(end))
-            else {
+            let (Some(s), Some(e)) = (
+                eval_interval_endpoint(start, budget),
+                eval_interval_endpoint(end, budget),
+            ) else {
                 return false;
             };
-            if s.is_nan() || e.is_nan() {
-                return false;
-            }
             out.push(NumInterval {
                 start: s,
                 end: e,
@@ -994,37 +1206,58 @@ fn collect_interval_leaves(expr: &Expr, out: &mut Vec<NumInterval>) -> bool {
             });
             true
         }
-        Expr::Union(items) => items.iter().all(|it| collect_interval_leaves(it, out)),
+        Expr::Union(items) => items
+            .iter()
+            .all(|it| collect_interval_leaves(it, budget, out)),
         _ => false,
     }
 }
 
-/// Canonicalize unions of real intervals (e.g. `[0, 1] U [1, 2]` -> `[0, 2]`) and closed/half-open
-/// degenerate intervals (`[1, 1]` -> `{1}`, `[1, 1)` -> `EmptySet`). Leaves bare open `(a, b)`
-/// untouched so ordered pairs like `(3, 1)` are never collapsed to `EmptySet`.
-pub fn normalize_interval_set(expr: &Expr) -> Option<Expr> {
-    match expr {
-        Expr::Union(_) => {}
-        Expr::Interval {
-            left_open: false, ..
-        }
-        | Expr::Interval {
-            right_open: false, ..
-        } => {}
-        _ => return None,
+fn intervals_to_set_expr(merged: &[NumInterval]) -> Expr {
+    if merged.is_empty() {
+        return Expr::EmptySet;
     }
+    if merged.len() == 1 {
+        return merged[0].to_expr();
+    }
+    if merged.iter().all(|iv| iv.is_singleton()) {
+        return Expr::FiniteSet(merged.iter().map(|iv| iv.start_expr.clone()).collect());
+    }
+    Expr::Union(merged.iter().map(|i| i.to_expr()).collect())
+}
+
+/// Canonicalize unions of real intervals/finite sets (e.g. `[0, 1) U {1}` -> `[0, 1]`, `[1, 1] U [2, 2]` -> `{1, 2}`)
+/// and closed/half-open degenerate intervals (`[x, x]` -> `{x}`, `[1, 1)` -> `EmptySet`).
+/// Leaves bare open `(a, b)` untouched so ordered pairs like `(3, 1)` are never collapsed to `EmptySet`.
+pub fn normalize_interval_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
+    if let Expr::Interval {
+        start,
+        end,
+        left_open,
+        right_open,
+    } = expr
+    {
+        if *left_open && *right_open {
+            return None;
+        }
+        // Symbolic degenerate intervals: `[x, x]` -> `{x}`, `[x, x)` / `(x, x]` -> `EmptySet`
+        if start == end && !start.contains_infinity() && !start.contains_nan_or_zoo() {
+            return Some(if !*left_open && !*right_open {
+                Expr::FiniteSet(vec![(**start).clone()])
+            } else {
+                Expr::EmptySet
+            });
+        }
+    } else if !matches!(expr, Expr::Union(_)) {
+        return None;
+    }
+
     let mut ivs = Vec::new();
-    if !collect_interval_leaves(expr, &mut ivs) {
+    if !collect_interval_leaves(expr, budget, &mut ivs) {
         return None;
     }
     let merged = normalize_intervals(ivs);
-    if merged.is_empty() {
-        Some(Expr::EmptySet)
-    } else if merged.len() == 1 {
-        Some(merged[0].to_expr())
-    } else {
-        Some(Expr::Union(merged.iter().map(|i| i.to_expr()).collect()))
-    }
+    Some(intervals_to_set_expr(&merged))
 }
 
 fn intersect_interval_lists(a: &[NumInterval], b: &[NumInterval]) -> Vec<NumInterval> {
@@ -1040,20 +1273,29 @@ fn intersect_interval_lists(a: &[NumInterval], b: &[NumInterval]) -> Vec<NumInte
 }
 
 fn normalize_intervals(mut ivs: Vec<NumInterval>) -> Vec<NumInterval> {
+    use std::cmp::Ordering;
     ivs.retain(|i| !i.is_empty());
     ivs.sort_by(|a, b| {
         a.start
-            .partial_cmp(&b.start)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .cmp_exact(&b.start)
+            .unwrap_or(Ordering::Equal)
             .then_with(|| a.left_open.cmp(&b.left_open))
     });
     let mut merged: Vec<NumInterval> = Vec::with_capacity(ivs.len());
     for iv in ivs {
         if let Some(last) = merged.last_mut() {
-            let touches = iv.start < last.end
-                || (iv.start == last.end && (!iv.left_open || !last.right_open));
+            let touches = match iv.start.cmp_exact(&last.end) {
+                Some(Ordering::Less) => true,
+                Some(Ordering::Equal) => !iv.left_open || !last.right_open,
+                _ => false,
+            };
             if touches {
-                if iv.end > last.end || (iv.end == last.end && !iv.right_open) {
+                let extend = match iv.end.cmp_exact(&last.end) {
+                    Some(Ordering::Greater) => true,
+                    Some(Ordering::Equal) => !iv.right_open,
+                    _ => false,
+                };
+                if extend {
                     last.end = iv.end;
                     last.right_open = iv.right_open;
                     last.end_expr = iv.end_expr;
@@ -1067,7 +1309,7 @@ fn normalize_intervals(mut ivs: Vec<NumInterval>) -> Vec<NumInterval> {
 }
 
 /// Convert a univariate inequality or conjunction of inequalities (including `|z|`) into a Set `Expr`
-/// (e.g., `-2 <= x <= 7` -> `[-2, 7]`, `1 <= |z| <= 3/2` -> `[-3/2, -1] U [1, 3/2]`, `0 < f_x < 1` -> `(0, 1)`).
+/// (e.g., `-2 <= x <= 7` -> `[-2, 7]`, `1 <= |z| <= 3/2` -> `[-3/2, -1] U [1, 3/2]`, `|x| = 1` -> `{-1, 1}`).
 pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
     let unwrapped = expr.unwrap_undefined_funcs();
     let free = unwrapped.free_symbols();
@@ -1082,27 +1324,14 @@ pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
         _ => return None,
     };
 
-    let mut current: Vec<NumInterval> = vec![NumInterval {
-        start: f64::NEG_INFINITY,
-        end: f64::INFINITY,
-        left_open: true,
-        right_open: true,
-        start_expr: Expr::Const(MathConst::NegInfinity),
-        end_expr: Expr::Const(MathConst::Infinity),
-    }];
+    let mut current: Vec<NumInterval> = vec![NumInterval::full_line()];
 
     for rel in rels {
         let ivs = single_relation_to_intervals(rel, &var, budget)?;
         current = intersect_interval_lists(&current, &ivs);
     }
 
-    if current.is_empty() {
-        Some(Expr::EmptySet)
-    } else if current.len() == 1 {
-        Some(current[0].to_expr())
-    } else {
-        Some(Expr::Union(current.iter().map(|i| i.to_expr()).collect()))
-    }
+    Some(intervals_to_set_expr(&current))
 }
 
 /// Prove whether a list of piecewise branch conditions (with at most one terminal `None` fallback)
@@ -1136,14 +1365,7 @@ pub fn conditions_pairwise_disjoint(conds: &[Option<&Expr>], budget: &BudgetConf
             r @ Expr::Relation { .. } => vec![r],
             _ => return false,
         };
-        let mut current: Vec<NumInterval> = vec![NumInterval {
-            start: f64::NEG_INFINITY,
-            end: f64::INFINITY,
-            left_open: true,
-            right_open: true,
-            start_expr: Expr::Const(MathConst::NegInfinity),
-            end_expr: Expr::Const(MathConst::Infinity),
-        }];
+        let mut current: Vec<NumInterval> = vec![NumInterval::full_line()];
         for rel in rels {
             let Some(ivs) = single_relation_to_intervals(rel, &var, budget) else {
                 return false;
@@ -1163,7 +1385,24 @@ pub fn conditions_pairwise_disjoint(conds: &[Option<&Expr>], budget: &BudgetConf
     true
 }
 
-fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) -> Option<Vec<NumInterval>> {
+fn eval_constant_relation(op: RelOp, val: &Endpoint) -> Option<bool> {
+    use std::cmp::Ordering;
+    let ord = val.cmp_exact(&Endpoint::Exact(BigRational::zero()))?;
+    Some(match op {
+        RelOp::Eq => ord == Ordering::Equal,
+        RelOp::Ne => ord != Ordering::Equal,
+        RelOp::Lt => ord == Ordering::Less,
+        RelOp::Le => matches!(ord, Ordering::Less | Ordering::Equal),
+        RelOp::Gt => ord == Ordering::Greater,
+        RelOp::Ge => matches!(ord, Ordering::Greater | Ordering::Equal),
+    })
+}
+
+fn single_relation_to_intervals(
+    rel: &Expr,
+    var: &str,
+    budget: &BudgetConfig,
+) -> Option<Vec<NumInterval>> {
     let Expr::Relation { op, lhs, rhs } = rel else {
         return None;
     };
@@ -1176,37 +1415,54 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
         return Some(ivs);
     }
 
-    // Case 2: Exact structural affine extraction `a * var + b op 0` (fixes P1-01 & P1-02).
-    // Use exact rational sign/value when available so scaled inequalities like `x / 10^13 > 0` work!
+    // Case 2: Exact structural affine extraction `a * var + b op 0`.
+    // Preserves exact `BigRational` bounds so `2^53 < x < 2^53 + 1` never collapses!
     let diff = Expr::Add(vec![(**lhs).clone(), Expr::Neg(Box::new((**rhs).clone()))]);
-    let (a_expr_raw, b_expr_raw) = extract_affine(&diff, var, 0, budget.max_depth)?;
+    let (a_expr_raw, b_expr_raw) = extract_affine(&diff, var, 0, budget)?;
     let a_expr = simplify_basic(a_expr_raw, budget);
     let b_expr = simplify_basic(b_expr_raw, budget);
     let (slope_neg, bound) = if let Some(ra) = eval_exact_rational(&a_expr, budget, 0) {
         if ra.is_zero() {
-            return None;
+            // Degenerate constant relation (e.g. `x = x` inside `And(x > 0, x = x)`)
+            let b_ep = eval_interval_endpoint(&b_expr, budget)?;
+            return if eval_constant_relation(*op, &b_ep)? {
+                Some(vec![NumInterval::full_line()])
+            } else {
+                Some(vec![])
+            };
         }
-        let b_val = if let Some(rb) = eval_exact_rational(&b_expr, budget, 0) {
-            (-rb / &ra).to_f64()?
+        let b_ep = if let Some(rb) = eval_exact_rational(&b_expr, budget, 0) {
+            let root = -rb / &ra;
+            if root.numer().bits() > budget.max_bigint_bits
+                || root.denom().bits() > budget.max_bigint_bits
+            {
+                return None;
+            }
+            Endpoint::Exact(root)
         } else {
             let intercept = eval_real_const(&b_expr)?;
             let slope = ra.to_f64()?;
             if !intercept.is_finite() || !slope.is_finite() || slope == 0.0 {
                 return None;
             }
-            -intercept / slope
+            let v = -intercept / slope;
+            if !v.is_finite() {
+                return None;
+            }
+            Endpoint::Approx(v)
         };
-        if !b_val.is_finite() {
-            return None;
-        }
-        (ra.is_negative(), b_val)
+        (ra.is_negative(), b_ep)
     } else {
         let slope = eval_real_const(&a_expr)?;
         let intercept = eval_real_const(&b_expr)?;
         if !slope.is_finite() || !intercept.is_finite() || slope.abs() < 1e-12 {
             return None;
         }
-        (slope < 0.0, -intercept / slope)
+        let v = -intercept / slope;
+        if !v.is_finite() {
+            return None;
+        }
+        (slope < 0.0, Endpoint::Approx(v))
     };
 
     // Solve `slope * x + intercept op 0` -> `x op' (-intercept / slope)`
@@ -1229,7 +1485,7 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
     let eff_op = if slope_neg { op.flip() } else { *op };
     let ivs = match eff_op {
         RelOp::Lt => vec![NumInterval {
-            start: f64::NEG_INFINITY,
+            start: Endpoint::NegInf,
             end: bound,
             left_open: true,
             right_open: true,
@@ -1237,7 +1493,7 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
             end_expr: bound_expr,
         }],
         RelOp::Le => vec![NumInterval {
-            start: f64::NEG_INFINITY,
+            start: Endpoint::NegInf,
             end: bound,
             left_open: true,
             right_open: false,
@@ -1246,7 +1502,7 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
         }],
         RelOp::Gt => vec![NumInterval {
             start: bound,
-            end: f64::INFINITY,
+            end: Endpoint::PosInf,
             left_open: true,
             right_open: true,
             start_expr: bound_expr,
@@ -1254,14 +1510,14 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
         }],
         RelOp::Ge => vec![NumInterval {
             start: bound,
-            end: f64::INFINITY,
+            end: Endpoint::PosInf,
             left_open: false,
             right_open: true,
             start_expr: bound_expr,
             end_expr: Expr::Const(MathConst::Infinity),
         }],
         RelOp::Eq => vec![NumInterval {
-            start: bound,
+            start: bound.clone(),
             end: bound,
             left_open: false,
             right_open: false,
@@ -1270,8 +1526,8 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
         }],
         RelOp::Ne => vec![
             NumInterval {
-                start: f64::NEG_INFINITY,
-                end: bound,
+                start: Endpoint::NegInf,
+                end: bound.clone(),
                 left_open: true,
                 right_open: true,
                 start_expr: Expr::Const(MathConst::NegInfinity),
@@ -1279,7 +1535,7 @@ fn single_relation_to_intervals(rel: &Expr, var: &str, budget: &BudgetConfig) ->
             },
             NumInterval {
                 start: bound,
-                end: f64::INFINITY,
+                end: Endpoint::PosInf,
                 left_open: true,
                 right_open: true,
                 start_expr: bound_expr,
@@ -1310,16 +1566,20 @@ fn match_abs_var_relation(
     if !matches!(&args[0], Expr::Symbol(s) if s == var) {
         return None;
     }
-    let c = eval_real_const(rhs)?;
+    let c = eval_interval_endpoint(rhs, budget)?;
+    if !c.is_finite() {
+        return None;
+    }
+    let neg_c = c.neg();
     let neg_rhs = simplify_basic(Expr::Neg(Box::new(rhs.clone())), budget);
     match op {
         RelOp::Le | RelOp::Lt => {
             let open = op == RelOp::Lt;
-            if c < 0.0 || (c == 0.0 && open) {
+            if c.is_negative() || (c.is_zero() && open) {
                 return Some(vec![]);
             }
             Some(vec![NumInterval {
-                start: -c,
+                start: neg_c,
                 end: c,
                 left_open: open,
                 right_open: open,
@@ -1329,21 +1589,13 @@ fn match_abs_var_relation(
         }
         RelOp::Ge | RelOp::Gt => {
             let open = op == RelOp::Gt;
-            // `|x| >= 0` is all reals, whereas `|x| > 0` excludes 0 -> `(-oo, 0) U (0, oo)`! (P1-03)
-            if c < 0.0 || (c == 0.0 && op == RelOp::Ge) {
-                return Some(vec![NumInterval {
-                    start: f64::NEG_INFINITY,
-                    end: f64::INFINITY,
-                    left_open: true,
-                    right_open: true,
-                    start_expr: Expr::Const(MathConst::NegInfinity),
-                    end_expr: Expr::Const(MathConst::Infinity),
-                }]);
+            if c.is_negative() || (c.is_zero() && op == RelOp::Ge) {
+                return Some(vec![NumInterval::full_line()]);
             }
             Some(vec![
                 NumInterval {
-                    start: f64::NEG_INFINITY,
-                    end: -c,
+                    start: Endpoint::NegInf,
+                    end: neg_c,
                     left_open: true,
                     right_open: open,
                     start_expr: Expr::Const(MathConst::NegInfinity),
@@ -1351,7 +1603,7 @@ fn match_abs_var_relation(
                 },
                 NumInterval {
                     start: c,
-                    end: f64::INFINITY,
+                    end: Endpoint::PosInf,
                     left_open: open,
                     right_open: true,
                     start_expr: rhs.clone(),
@@ -1359,14 +1611,102 @@ fn match_abs_var_relation(
                 },
             ])
         }
-        _ => None,
+        RelOp::Eq => {
+            if c.is_negative() {
+                Some(vec![])
+            } else if c.is_zero() {
+                Some(vec![NumInterval {
+                    start: c.clone(),
+                    end: c,
+                    left_open: false,
+                    right_open: false,
+                    start_expr: rhs.clone(),
+                    end_expr: rhs.clone(),
+                }])
+            } else {
+                Some(vec![
+                    NumInterval {
+                        start: neg_c.clone(),
+                        end: neg_c,
+                        left_open: false,
+                        right_open: false,
+                        start_expr: neg_rhs.clone(),
+                        end_expr: neg_rhs,
+                    },
+                    NumInterval {
+                        start: c.clone(),
+                        end: c,
+                        left_open: false,
+                        right_open: false,
+                        start_expr: rhs.clone(),
+                        end_expr: rhs.clone(),
+                    },
+                ])
+            }
+        }
+        RelOp::Ne => {
+            if c.is_negative() {
+                Some(vec![NumInterval::full_line()])
+            } else if c.is_zero() {
+                Some(vec![
+                    NumInterval {
+                        start: Endpoint::NegInf,
+                        end: c.clone(),
+                        left_open: true,
+                        right_open: true,
+                        start_expr: Expr::Const(MathConst::NegInfinity),
+                        end_expr: rhs.clone(),
+                    },
+                    NumInterval {
+                        start: c,
+                        end: Endpoint::PosInf,
+                        left_open: true,
+                        right_open: true,
+                        start_expr: rhs.clone(),
+                        end_expr: Expr::Const(MathConst::Infinity),
+                    },
+                ])
+            } else {
+                Some(vec![
+                    NumInterval {
+                        start: Endpoint::NegInf,
+                        end: neg_c.clone(),
+                        left_open: true,
+                        right_open: true,
+                        start_expr: Expr::Const(MathConst::NegInfinity),
+                        end_expr: neg_rhs.clone(),
+                    },
+                    NumInterval {
+                        start: neg_c,
+                        end: c.clone(),
+                        left_open: true,
+                        right_open: true,
+                        start_expr: neg_rhs,
+                        end_expr: rhs.clone(),
+                    },
+                    NumInterval {
+                        start: c,
+                        end: Endpoint::PosInf,
+                        left_open: true,
+                        right_open: true,
+                        start_expr: rhs.clone(),
+                        end_expr: Expr::Const(MathConst::Infinity),
+                    },
+                ])
+            }
+        }
     }
 }
 
 /// Structurally decompose `expr` into `(a, b)` such that `expr == a * var + b` where neither `a`
 /// nor `b` references `var`. Returns `None` for any nonlinear expression (e.g. `x^2`, `x*(x-1)`).
-fn extract_affine(expr: &Expr, var: &str, depth: usize, max_depth: usize) -> Option<(Expr, Expr)> {
-    if depth > max_depth {
+fn extract_affine(
+    expr: &Expr,
+    var: &str,
+    depth: usize,
+    budget: &BudgetConfig,
+) -> Option<(Expr, Expr)> {
+    if depth > budget.max_depth {
         return None;
     }
     if !expr.free_symbols().contains(var) {
@@ -1376,14 +1716,14 @@ fn extract_affine(expr: &Expr, var: &str, depth: usize, max_depth: usize) -> Opt
     match expr {
         Expr::Symbol(s) if s == var => Some((Expr::one(), Expr::zero())),
         Expr::Neg(inner) => {
-            let (a, b) = extract_affine(inner, var, d, max_depth)?;
+            let (a, b) = extract_affine(inner, var, d, budget)?;
             Some((Expr::Neg(Box::new(a)), Expr::Neg(Box::new(b))))
         }
         Expr::Add(terms) => {
             let mut a_terms = Vec::with_capacity(terms.len());
             let mut b_terms = Vec::with_capacity(terms.len());
             for t in terms {
-                let (a, b) = extract_affine(t, var, d, max_depth)?;
+                let (a, b) = extract_affine(t, var, d, budget)?;
                 if !a.is_zero() {
                     a_terms.push(a);
                 }
@@ -1409,10 +1749,9 @@ fn extract_affine(expr: &Expr, var: &str, depth: usize, max_depth: usize) -> Opt
             for f in factors {
                 if f.free_symbols().contains(var) {
                     if var_factor.is_some() {
-                        // Product of two factors containing `var` -> nonlinear!
                         return None;
                     }
-                    var_factor = Some(extract_affine(f, var, d, max_depth)?);
+                    var_factor = Some(extract_affine(f, var, d, budget)?);
                 } else {
                     const_factors.push(f.clone());
                 }
@@ -1442,7 +1781,7 @@ fn extract_affine(expr: &Expr, var: &str, depth: usize, max_depth: usize) -> Opt
             if den.free_symbols().contains(var) {
                 return None;
             }
-            let (a, b) = extract_affine(num, var, d, max_depth)?;
+            let (a, b) = extract_affine(num, var, d, budget)?;
             let new_a = if a.is_zero() {
                 Expr::zero()
             } else {
@@ -1457,10 +1796,9 @@ fn extract_affine(expr: &Expr, var: &str, depth: usize, max_depth: usize) -> Opt
         }
         Expr::Pow(base, exp) => {
             if !exp.free_symbols().contains(var) {
-                // Only treat as linear when exponent is EXACTLY 1 (never `1 + 1e-13`)!
-                if let Some(r) = eval_exact_rational(exp, &BudgetConfig::default(), 0) {
+                if let Some(r) = eval_exact_rational(exp, budget, 0) {
                     if r.is_one() {
-                        return extract_affine(base, var, d, max_depth);
+                        return extract_affine(base, var, d, budget);
                     }
                 }
             }

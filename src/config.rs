@@ -142,10 +142,11 @@ pub struct EvalBudget {
 
 impl EvalBudget {
     pub fn from_config(budget: &BudgetConfig, deadline: Option<std::time::Instant>) -> Self {
+        let already_expired = deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
         Self {
-            steps_left: budget.max_eval_steps,
+            steps_left: if already_expired { 0 } else { budget.max_eval_steps },
             deadline,
-            timed_out: false,
+            timed_out: already_expired,
         }
     }
 

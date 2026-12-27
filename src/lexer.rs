@@ -274,6 +274,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                             "Im" => push_tok!(Token::Cmd("Im".into())),
                                             "rank" => push_tok!(Token::Cmd("rank".into())),
                                             "tr" => push_tok!(Token::Cmd("tr".into())),
+                                            "sign" | "sgn" => push_tok!(Token::Cmd("sign".into())),
                                             s if s.eq_ignore_ascii_case("and")
                                                 || s.eq_ignore_ascii_case("or") =>
                                             {
@@ -339,7 +340,21 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                         "left" | "right" | "mleft" | "mright" | "big" | "Big" | "bigg" | "Bigg"
                         | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl" | "biggr" | "limits"
                         | "nolimits" | "textstyle" | "scriptstyle" | "displaystyle" | "quad"
-                        | "qquad" | "enspace" | "thinspace" | "hspace" | "phantom" => {
+                        | "qquad" | "enspace" | "thinspace" => {
+                            continue;
+                        }
+                        "hspace" | "phantom" => {
+                            // Consume mandatory `{...}` argument so `\phantom{3}` doesn't leave `3` in the math!
+                            while i < n && bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            if i < n && bytes[i] == b'{' {
+                                if let Some(close) =
+                                    crate::normalizer::find_matching_brace(bytes, i, n)
+                                {
+                                    i = close + 1;
+                                }
+                            }
                             continue;
                         }
                         "cdot" | "times" | "ast" => push_tok!(Token::Star),
@@ -375,8 +390,14 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                             paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
                             push_tok!(Token::RSetBrace);
                         }
-                        "lbrack" => push_tok!(Token::LBracket),
-                        "rbrack" => push_tok!(Token::RBracket),
+                        "lbrack" => {
+                            paren_bracket_depth += 1;
+                            push_tok!(Token::LBracket);
+                        }
+                        "rbrack" => {
+                            paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
+                            push_tok!(Token::RBracket);
+                        }
                         "dfrac" | "tfrac" | "cfrac" => push_tok!(Token::Cmd("frac".into())),
                         "dbinom" | "tbinom" => push_tok!(Token::Cmd("binom".into())),
                         "imath" => push_tok!(Token::Cmd("i".into())),
@@ -495,11 +516,20 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                 while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
+                while i < n && bytes[i] == b'\'' {
+                    i += 1;
+                }
                 push_tok!(Token::Ident(input[start..i].to_string()));
             } else {
-                // LaTeX math mode: each ASCII letter is an individual variable token
-                push_tok!(Token::Ident((b as char).to_string()));
+                // LaTeX math mode: each ASCII letter is an individual variable token (with optional primes `f'`, `f''`)
+                let mut name = String::with_capacity(2);
+                name.push(b as char);
                 i += 1;
+                while i < n && bytes[i] == b'\'' {
+                    name.push('\'');
+                    i += 1;
+                }
+                push_tok!(Token::Ident(name));
             }
             continue;
         }
@@ -664,20 +694,35 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                     '⌈' => push_tok!(Token::LCeil),
                     '⌉' => push_tok!(Token::RCeil),
                     '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹' => {
-                        let digit = match ch {
-                            '⁰' => "0",
-                            '¹' => "1",
-                            '²' => "2",
-                            '³' => "3",
-                            '⁴' => "4",
-                            '⁵' => "5",
-                            '⁶' => "6",
-                            '⁷' => "7",
-                            '⁸' => "8",
-                            _ => "9",
+                        let sup_digit = |c: char| -> Option<char> {
+                            match c {
+                                '⁰' => Some('0'),
+                                '¹' => Some('1'),
+                                '²' => Some('2'),
+                                '³' => Some('3'),
+                                '⁴' => Some('4'),
+                                '⁵' => Some('5'),
+                                '⁶' => Some('6'),
+                                '⁷' => Some('7'),
+                                '⁸' => Some('8'),
+                                '⁹' => Some('9'),
+                                _ => None,
+                            }
                         };
+                        let mut digits = String::new();
+                        digits.push(sup_digit(ch).unwrap());
+                        while i < n {
+                            if let Some(next_ch) = input[i..].chars().next() {
+                                if let Some(d) = sup_digit(next_ch) {
+                                    digits.push(d);
+                                    i += next_ch.len_utf8();
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
                         push_tok!(Token::Caret);
-                        push_tok!(Token::Number(digit.into()));
+                        push_tok!(Token::Number(digits));
                     }
                     c if c.is_alphabetic() => push_tok!(Token::Ident(c.to_string())),
                     _ => {}

@@ -9,7 +9,7 @@ use crate::extractor::extract_and_parse;
 use crate::verifier::{expr_eq, verify_items, verify_items_checked};
 use num_bigint::BigInt;
 use pyo3::create_exception;
-use pyo3::exceptions::{PyBaseException, PyValueError};
+use pyo3::exceptions::{PyBaseException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyInt, PyList, PyString};
 use rayon::prelude::*;
@@ -332,12 +332,23 @@ fn py_single_to_parsed_item(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> Py
     if let Ok(s) = obj.extract::<String>() {
         return Ok(ParsedItem::Str(s));
     }
-    // Preserve arbitrary-precision Python `int` (fixes P2-12: `2**63 != 2**63 + 1`!)
+    // Preserve arbitrary-precision Python `int` via exact binary representation (bypasses `__str__` overrides
+    // and CPython's 4,300-digit decimal string limit while respecting `max_bigint_bits`!).
     if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
-        let s = obj.str()?.to_string();
-        if let Ok(bi) = s.parse::<BigInt>() {
-            return Ok(ParsedItem::Expr(Expr::Int(bi)));
+        if let Ok(v) = obj.extract::<i64>() {
+            return Ok(ParsedItem::Expr(Expr::int(v)));
         }
+        let bit_len: usize = obj.call_method0("bit_length")?.extract()?;
+        if (bit_len as u64) > budget.max_bigint_bits {
+            return Err(PyValueError::new_err("integer exceeds max_bigint_bits budget"));
+        }
+        let byte_len = (bit_len + 8) / 8;
+        let kwargs = pyo3::types::PyDict::new(obj.py());
+        kwargs.set_item("signed", true)?;
+        let py_bytes = obj.call_method("to_bytes", (byte_len, "big"), Some(&kwargs))?;
+        let raw: &[u8] = py_bytes.extract()?;
+        let bi = BigInt::from_signed_bytes_be(raw);
+        return Ok(ParsedItem::Expr(Expr::Int(bi)));
     }
     if obj.is_instance_of::<pyo3::types::PyFloat>() {
         if let Ok(f) = obj.extract::<f64>() {
@@ -355,11 +366,16 @@ fn py_single_to_parsed_item(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> Py
     Ok(ParsedItem::Str(s))
 }
 
-fn timeout_to_deadline(timeout: Option<i64>) -> Result<Option<Instant>, ()> {
+fn timeout_to_deadline(timeout: Option<i64>) -> PyResult<Result<Option<Instant>, ()>> {
     match timeout {
-        None => Ok(None),
-        Some(secs) if secs <= 0 => Err(()),
-        Some(secs) => Ok(Some(Instant::now() + Duration::from_secs(secs as u64))),
+        None => Ok(Ok(None)),
+        Some(secs) if secs <= 0 => Ok(Err(())),
+        Some(secs) => match Instant::now().checked_add(Duration::from_secs(secs as u64)) {
+            Some(dl) => Ok(Ok(Some(dl))),
+            None => Err(PyValueError::new_err(
+                "timeout value exceeds representable Instant range",
+            )),
+        },
     }
 }
 
@@ -383,7 +399,7 @@ fn parse(
     parsing_timeout: Option<i64>,
     raise_on_error: bool,
 ) -> PyResult<Vec<PyObject>> {
-    let deadline = match timeout_to_deadline(parsing_timeout) {
+    let deadline = match timeout_to_deadline(parsing_timeout)? {
         Ok(dl) => dl,
         Err(()) => {
             if raise_on_error {
@@ -439,7 +455,7 @@ fn verify(
     timeout_seconds: Option<i64>,
     raise_on_error: bool,
 ) -> PyResult<bool> {
-    let deadline = match timeout_to_deadline(timeout_seconds) {
+    let deadline = match timeout_to_deadline(timeout_seconds)? {
         Ok(dl) => dl,
         Err(()) => {
             if raise_on_error {
@@ -507,13 +523,20 @@ fn verify_batch(
         budget: BudgetConfig::default(),
         deadline: None,
     };
-    let mut gold_rows = Vec::with_capacity(golds.len());
-    let mut target_rows = Vec::with_capacity(targets.len());
-    for g in golds.iter() {
-        gold_rows.push(py_to_parsed_items(&g, &cfg.budget)?);
+    let gold_snapshot: Vec<Bound<'_, PyAny>> = golds.iter().collect();
+    let target_snapshot: Vec<Bound<'_, PyAny>> = targets.iter().collect();
+    let mut gold_rows = Vec::with_capacity(gold_snapshot.len());
+    let mut target_rows = Vec::with_capacity(target_snapshot.len());
+    for g in &gold_snapshot {
+        gold_rows.push(py_to_parsed_items(g, &cfg.budget)?);
     }
-    for t in targets.iter() {
-        target_rows.push(py_to_parsed_items(&t, &cfg.budget)?);
+    for t in &target_snapshot {
+        target_rows.push(py_to_parsed_items(t, &cfg.budget)?);
+    }
+    if gold_rows.len() != target_rows.len() {
+        return Err(PyValueError::new_err(
+            "golds and targets length changed during conversion",
+        ));
     }
     Ok(py.allow_threads(|| {
         gold_rows
@@ -525,16 +548,26 @@ fn verify_batch(
 }
 
 /// Pack a Python iterable of strings into a single contiguous UTF-8 arena + `(start, end)` spans.
-/// Turns N individual heap `String` allocations into 1 single allocation under the GIL (zero `unsafe`).
+/// Rejects bare `str` inputs and checks capacity overflow safely (zero `unsafe`).
 fn pack_str_arena(seq: &Bound<'_, PyAny>) -> PyResult<(String, Vec<(usize, usize)>)> {
+    if seq.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(
+            "expected a sequence of strings, not a bare str",
+        ));
+    }
     if let Ok(list) = seq.downcast::<PyList>() {
         let n = list.len();
         let mut total_bytes = 0usize;
         for item in list.iter() {
             let s = item.downcast::<PyString>()?;
-            total_bytes += s.to_str()?.len();
+            total_bytes = total_bytes
+                .checked_add(s.to_str()?.len())
+                .ok_or_else(|| PyValueError::new_err("batch string arena exceeds size limit"))?;
         }
-        let mut arena = String::with_capacity(total_bytes);
+        let mut arena = String::new();
+        arena
+            .try_reserve(total_bytes)
+            .map_err(|_| PyValueError::new_err("batch string arena allocation failed"))?;
         let mut spans = Vec::with_capacity(n);
         for item in list.iter() {
             let s = item.downcast::<PyString>()?;
@@ -551,6 +584,9 @@ fn pack_str_arena(seq: &Bound<'_, PyAny>) -> PyResult<(String, Vec<(usize, usize
         let item = item?;
         let s = item.downcast::<PyString>()?;
         let slice = s.to_str()?;
+        arena
+            .try_reserve(slice.len())
+            .map_err(|_| PyValueError::new_err("batch string arena allocation failed"))?;
         let start = arena.len();
         arena.push_str(slice);
         spans.push((start, arena.len()));

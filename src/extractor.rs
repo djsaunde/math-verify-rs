@@ -61,9 +61,13 @@ static EXPR_OR_NUM_RE: Lazy<Regex> = Lazy::new(|| {
         ),
         sign = sign
     );
-    // Must end in a digit, `%`, or `)` so trailing markdown bold `**` (e.g. `**129**`) never matches as an expr!
-    // Allows scientific notation (`1e3+2`, `2+3e4`) and percentage terms (`42+1%`) inside expressions (P1-17).
-    let expr = r"(?P<expr>[+\-\u{2212}]?\(?[+\-\u{2212}]?(?:\d|\.\d)[\d\.\s\+\-\u{2212}\*×/\^\(\)÷eE%]*[\+\-\u{2212}\*×/\^\(\)÷][\d\.\s\+\-\u{2212}\*×/\^\(\)÷eE%]*[\d\)%])";
+    // Must end in a digit, `,ddd` thousands group, `%`, or `)` so trailing markdown bold `**` never matches as an expr!
+    // Allows scientific notation (`1e3+2`, `2+3e4`), thousands-grouped digits (`1+2,345`), and Unicode ops (`3 × 4`, `42 − 10`).
+    let body = r"(?:,\d{3}|[\d\.\s\+\-\u{2212}\*×/\^\(\)÷eE%])*";
+    let expr = format!(
+        r"(?P<expr>[+\-\u{{2212}}]?\(?[+\-\u{{2212}}]?(?:\d|\.\d){body}[\+\-\u{{2212}}\*×/\^\(\)÷]{body}(?:,\d{{3}}|[\d\)%]))",
+        body = body
+    );
     let prefix = r"(?:^|[\s=])(?:\*\*)?";
     let suffix = r"(?:\*\*)?(?:[.,:\s\)\$]|$)";
     let pat = format!(
@@ -89,17 +93,20 @@ struct RawLatexAtom<'a> {
     is_percent: bool,
 }
 
-/// Fast O(1)-alloc inline stack buffer for up to 6 connected LaTeX atoms (eliminates per-group Vec mallocs!).
-#[derive(Debug, Clone, Copy)]
-struct AtomChain<'a> {
-    items: [RawLatexAtom<'a>; 6],
-    len: u8,
+/// Fast O(1)-alloc inline buffer for up to 6 connected LaTeX atoms, spilling seamlessly to `Vec` if >6.
+#[derive(Debug, Clone)]
+enum AtomChain<'a> {
+    Inline {
+        items: [RawLatexAtom<'a>; 6],
+        len: u8,
+    },
+    Heap(Vec<RawLatexAtom<'a>>),
 }
 
 impl<'a> AtomChain<'a> {
     #[inline]
     fn single(atom: RawLatexAtom<'a>) -> Self {
-        Self {
+        Self::Inline {
             items: [atom; 6],
             len: 1,
         }
@@ -107,15 +114,28 @@ impl<'a> AtomChain<'a> {
 
     #[inline]
     fn push(&mut self, atom: RawLatexAtom<'a>) {
-        if (self.len as usize) < 6 {
-            self.items[self.len as usize] = atom;
-            self.len += 1;
+        match self {
+            Self::Inline { items, len } => {
+                if (*len as usize) < 6 {
+                    items[*len as usize] = atom;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(&items[..6]);
+                    v.push(atom);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(atom),
         }
     }
 
     #[inline]
     fn as_slice(&self) -> &[RawLatexAtom<'a>] {
-        &self.items[..self.len as usize]
+        match self {
+            Self::Inline { items, len } => &items[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
     }
 }
 
@@ -166,6 +186,7 @@ fn scan_latex_atoms<'a>(pred: &'a str, include_plain_frac: bool) -> Vec<RawLatex
     let mut i = 0;
     let mut no_more_display_dollar = false;
     let mut no_more_display_bracket = false;
+    let mut cached_line_end: usize = 0;
 
     while i < n {
         // SIMD jump straight to the next `$`, `\`, or `[` (32 bytes/cycle via AVX2/SSE2!)
@@ -175,7 +196,7 @@ fn scan_latex_atoms<'a>(pred: &'a str, include_plain_frac: bool) -> Vec<RawLatex
         let pos = i + rel;
         let b = bytes[pos];
 
-        // 5. Inline bracket: \s[...]\s (detected directly on `[` preceded by whitespace!)
+        // 5. Inline bracket: \s[...]\s (use surrounding whitespace for boundary check only, never in span!)
         if b == b'[' {
             if pos > 0 && bytes[pos - 1].is_ascii_whitespace() && !is_escaped(bytes, pos) {
                 let content_start = pos + 1;
@@ -192,10 +213,10 @@ fn scan_latex_atoms<'a>(pred: &'a str, include_plain_frac: bool) -> Vec<RawLatex
                 if let Some(end_content) = found {
                     if end_content > content_start {
                         let content = &pred[content_start..end_content];
-                        let raw_end = end_content + 2;
+                        let raw_end = end_content + 1;
                         let (end, is_percent) = consume_percent_suffix(pred, raw_end);
                         atoms.push(RawLatexAtom {
-                            start: pos - 1,
+                            start: pos,
                             end,
                             content,
                             is_boxed_raw: false,
@@ -295,11 +316,14 @@ fn scan_latex_atoms<'a>(pred: &'a str, include_plain_frac: bool) -> Vec<RawLatex
             continue;
         }
 
-        // 3. Inline parenthesis: \(...\) (single-line only, matching parser.py)
+        // 3. Inline parenthesis: \(...\) (single-line only, with cached line_end to stay strictly O(n)!)
         if b == b'\\' && i + 1 < n && bytes[i + 1] == b'(' && !is_escaped(bytes, i) {
             let content_start = i + 2;
-            let line_end = memchr(b'\n', &bytes[content_start..])
-                .map_or(n, |r| content_start + r);
+            if cached_line_end < content_start {
+                cached_line_end = memchr(b'\n', &bytes[content_start..])
+                    .map_or(n, |r| content_start + r);
+            }
+            let line_end = cached_line_end;
             let mut j = content_start;
             let mut found = None;
             while let Some(r2) = memmem::find(&bytes[j..line_end], b"\\)") {
@@ -382,11 +406,18 @@ fn scan_latex_atoms<'a>(pred: &'a str, include_plain_frac: bool) -> Vec<RawLatex
         i += 1;
     }
 
-    // 6. Standalone `\frac{num}{num}` outside already-matched math spans (skip if no `\frac`)
+    // 6. Standalone `\frac{num}{num}` outside already-matched math spans (O(n) cursor scan!)
     if include_plain_frac && memmem::find(bytes, b"\\frac").is_some() {
+        let orig_len = atoms.len();
+        let mut cursor = 0usize;
         let mut added = false;
         for m in PLAIN_FRAC_RE.find_iter(pred) {
-            let overlaps = atoms.iter().any(|a| m.start() >= a.start && m.end() <= a.end);
+            while cursor < orig_len && atoms[cursor].end <= m.start() {
+                cursor += 1;
+            }
+            let overlaps = cursor < orig_len
+                && m.start() >= atoms[cursor].start
+                && m.end() <= atoms[cursor].end;
             if !overlaps {
                 let (end, is_percent) = consume_percent_suffix(pred, m.end());
                 atoms.push(RawLatexAtom {
@@ -408,21 +439,31 @@ fn scan_latex_atoms<'a>(pred: &'a str, include_plain_frac: bool) -> Vec<RawLatex
     atoms
 }
 
-/// Scan for raw `\boxed{...}` / `\fbox{...}` occurrences with balanced braces (even outside `$...$`).
+/// Scan for raw `\boxed{...}` / `\fbox{...}` occurrences with balanced braces in O(n) time.
 fn scan_raw_boxed<'a>(pred: &'a str) -> Option<RawLatexAtom<'a>> {
     let bytes = pred.as_bytes();
     let n = bytes.len();
     let mut first_start: Option<usize> = None;
     let mut last_balanced_end: Option<usize> = None;
     let mut pos = 0;
+    let mut next_boxed = memmem::find(bytes, b"\\boxed{");
+    let mut next_fbox = memmem::find(bytes, b"\\fbox{");
 
     while pos < n {
-        let b = pred[pos..].find("\\boxed{").map(|r| (pos + r, 6usize));
-        let f = pred[pos..].find("\\fbox{").map(|r| (pos + r, 5usize));
-        let (start, cmd_len) = match (b, f) {
-            (Some(x), Some(y)) => if x.0 <= y.0 { x } else { y },
-            (Some(x), None) => x,
-            (None, Some(y)) => y,
+        if let Some(nb) = next_boxed {
+            if nb < pos {
+                next_boxed = memmem::find(&bytes[pos..], b"\\boxed{").map(|r| pos + r);
+            }
+        }
+        if let Some(nf) = next_fbox {
+            if nf < pos {
+                next_fbox = memmem::find(&bytes[pos..], b"\\fbox{").map(|r| pos + r);
+            }
+        }
+        let (start, cmd_len) = match (next_boxed, next_fbox) {
+            (Some(b), Some(f)) => if b <= f { (b, 6usize) } else { (f, 5usize) },
+            (Some(b), None) => (b, 6usize),
+            (None, Some(f)) => (f, 5usize),
             (None, None) => break,
         };
         let brace_pos = start + cmd_len;
@@ -485,10 +526,13 @@ fn group_connected_atoms<'a>(
         let start = atoms[i].start;
         let mut end = atoms[i].end;
         let mut j = i + 1;
-        while j < atoms.len() && (chain.len as usize) < 6 {
+        while j < atoms.len() {
             if only_boxed && !atoms[j].contains_boxed {
                 j += 1;
                 continue;
+            }
+            if end > atoms[j].start {
+                break;
             }
             let between = &pred[end..atoms[j].start];
             if between.len() <= 16 {
@@ -689,13 +733,14 @@ fn collect_expr_candidates_from<'a>(
 
         // Reject markdown bold delimiters mis-matched as `**` exponentiation (`**2** 3`, `2 **3**`),
         // while preserving valid spaced exponentiation (`2 ** 3`, `**2 ** 3**`).
+        // IMPORTANT: index into `slice` (not `pred`), since `em` offsets are slice-relative!
         let expr_match = caps.name("expr");
         let expr_str = expr_match.map(|x| x.as_str());
         if let Some(em) = expr_match {
             let es = em.as_str();
             if es.contains("**") {
-                let left_bold = pred[..em.start()].ends_with("**");
-                let right_bold = pred[em.end()..].starts_with("**");
+                let left_bold = slice[..em.start()].ends_with("**");
+                let right_bold = slice[em.end()..].starts_with("**");
                 if left_bold != right_bold {
                     continue;
                 }
@@ -833,8 +878,10 @@ fn collect_string_candidates<'a>(
 }
 
 fn parse_latex_with_last_eq_fallback(latex: &str, budget: &BudgetConfig) -> Option<Expr> {
-    if let Ok(expr) = parse_latex_expr(latex, budget) {
-        return Some(expr);
+    match parse_latex_expr(latex, budget) {
+        Ok(expr) => return Some(expr),
+        Err(crate::lexer::ParseError::BudgetExceeded(_)) => return None,
+        Err(_) => {}
     }
     let last_eq = get_last_eq(latex);
     if last_eq != latex {
@@ -1055,11 +1102,16 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     false
 }
 
-/// Ultra-fast direct integer parser (bypasses lexer/parser/simplifier for plain `42`, `-17`, `1,234`).
+/// Ultra-fast direct integer parser honoring configured safety budgets.
 #[inline]
-fn try_parse_fast_i64(s: &str) -> Option<Expr> {
+fn try_parse_fast_i64(s: &str, budget: &BudgetConfig) -> Option<Expr> {
     let t = s.trim();
-    if t.is_empty() || t.len() > 18 {
+    if t.is_empty()
+        || t.len() > 18
+        || t.len() > budget.max_latex_bytes
+        || budget.max_tokens == 0
+        || budget.max_ast_nodes == 0
+    {
         return None;
     }
     let b = t.as_bytes();
@@ -1069,6 +1121,10 @@ fn try_parse_fast_i64(s: &str) -> Option<Expr> {
     }
     if b[start..].iter().all(|c| c.is_ascii_digit()) {
         if let Ok(v) = t.parse::<i64>() {
+            let bits = (64 - v.unsigned_abs().leading_zeros()) as u64;
+            if bits > budget.max_bigint_bits {
+                return None;
+            }
             return Some(Expr::int(v));
         }
     }
@@ -1102,7 +1158,7 @@ pub fn extract_and_parse(
                     _ => None,
                 }) {
                     // Instant integer short-circuit: `$42$`, `$-17$` -> 0 regexes, 0 lexer, 0 parser!
-                    if let Some(fast_int) = try_parse_fast_i64(inner) {
+                    if let Some(fast_int) = try_parse_fast_i64(inner, budget) {
                         let mut out = Vec::with_capacity(2);
                         out.push(ParsedItem::Expr(fast_int));
                         if fallback_mode == FallbackMode::FirstMatch {
@@ -1200,24 +1256,37 @@ pub fn extract_and_parse(
     let has_gsm8k_anchor = memmem::find(pred.as_bytes(), b"####").is_some();
 
     // Fast path C: Terminal GSM8K `#### <answer>` line when no higher-priority anchor exists
+    let has_expr_target = targets
+        .iter()
+        .any(|t| matches!(t, ExtractionTarget::Expr(_)));
     if !has_string_target && !has_boxed_token && !has_final_answer && has_gsm8k_anchor {
         let trimmed_end = pred.trim_end();
         let line_start = trimmed_end.rfind('\n').map_or(0, |idx| idx + 1);
         let last_line = &pred[line_start..];
         let after_hashes = last_line.trim_start().strip_prefix("####");
         if let Some(rest) = after_hashes {
-            // Ultra-fast integer short-circuit for `#### 42`, `#### -18`, `#### $1,234`!
+            // Ultra-fast integer short-circuit ONLY when an Expr target is configured!
             let rest_trim = rest.trim().trim_end_matches('.');
-            if let Some(fast_int) = try_parse_fast_i64(rest_trim) {
-                let mut out = Vec::with_capacity(2);
-                out.push(ParsedItem::Expr(fast_int));
-                if fallback_mode == FallbackMode::FirstMatch {
-                    let clean = rest_trim.trim_start_matches('+');
-                    let clean_zero = clean.trim_start_matches('0');
-                    let fb = if clean_zero.is_empty() { "0" } else { clean_zero };
-                    out.push(ParsedItem::Str(fb.to_string()));
+            if has_expr_target {
+                if let Some(fast_int) = try_parse_fast_i64(rest_trim, budget) {
+                    let mut out = Vec::with_capacity(2);
+                    out.push(ParsedItem::Expr(fast_int));
+                    if fallback_mode == FallbackMode::FirstMatch {
+                        let neg = rest_trim.starts_with('-');
+                        let digits = rest_trim
+                            .trim_start_matches(['+', '-'])
+                            .trim_start_matches('0');
+                        let fb = if digits.is_empty() {
+                            "0".to_string()
+                        } else if neg {
+                            format!("-{}", digits)
+                        } else {
+                            digits.to_string()
+                        };
+                        out.push(ParsedItem::Str(fb));
+                    }
+                    return out;
                 }
-                return out;
             }
             let line_hints = AnchorHints {
                 has_final_answer: false,

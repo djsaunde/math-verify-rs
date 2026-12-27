@@ -11,17 +11,8 @@ use std::f64::consts::{E, PI};
 
 pub const EULER_GAMMA: f64 = 0.57721566490153286060651209008240243;
 
-/// Compute Lanczos approximation of the Gamma function for real `x`.
-pub fn gamma_f64(x: f64) -> f64 {
-    if !x.is_finite() {
-        return f64::NAN;
-    }
-    if x <= 0.0 && x.fract() == 0.0 {
-        return f64::NAN;
-    }
-    if x < 0.5 {
-        return PI / ((PI * x).sin() * gamma_f64(1.0 - x));
-    }
+/// Compute `ln(Gamma(x))` for real `x >= 0.5` via Lanczos approximation in log space (zero overflow!).
+fn ln_gamma_pos_f64(x: f64) -> f64 {
     const G: f64 = 7.0;
     const P: [f64; 9] = [
         0.99999999999980993,
@@ -39,17 +30,41 @@ pub fn gamma_f64(x: f64) -> f64 {
     for (i, &coeff) in P.iter().enumerate().skip(1) {
         a += coeff / (z + i as f64);
     }
-    let t = z + G + 0.5;
     if a <= 0.0 {
         return f64::NAN;
     }
-    let log_gamma = 0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + a.ln();
-    log_gamma.exp()
+    let t = z + G + 0.5;
+    0.5 * (2.0 * PI).ln() + (z + 0.5) * t.ln() - t + a.ln()
 }
 
-/// Complex Gamma via Lanczos approximation.
+/// Compute Lanczos approximation of the Gamma function for real `x` entirely in signed log space
+/// (eliminates intermediate overflow in both direct evaluation and reflection `Gamma(-171.5)`!).
+pub fn gamma_f64(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    if x <= 0.0 && x.fract() == 0.0 {
+        return f64::NAN;
+    }
+    if x < 0.5 {
+        let sin_px = (PI * x).sin();
+        if sin_px == 0.0 {
+            return f64::NAN;
+        }
+        let ln_abs = PI.ln() - sin_px.abs().ln() - ln_gamma_pos_f64(1.0 - x);
+        let mag = ln_abs.exp();
+        return if sin_px < 0.0 { -mag } else { mag };
+    }
+    ln_gamma_pos_f64(x).exp()
+}
+
+/// Complex Gamma via Lanczos approximation in log space (with negative-integer pole rejection!).
 pub fn gamma_c64(z: Complex64) -> Complex64 {
     if !z.re.is_finite() || !z.im.is_finite() {
+        return Complex64::new(f64::NAN, f64::NAN);
+    }
+    // Reject poles at z = 0, -1, -2, ... where real Gamma is undefined
+    if z.im == 0.0 && z.re <= 0.0 && z.re.fract() == 0.0 {
         return Complex64::new(f64::NAN, f64::NAN);
     }
     if z.re < 0.5 {
@@ -244,7 +259,7 @@ pub fn eval_real_budgeted(
     max_depth: usize,
     budget: &mut EvalBudget,
 ) -> Option<f64> {
-    if depth > max_depth || !budget.tick() {
+    if depth > max_depth || depth == usize::MAX || !budget.tick() {
         return None;
     }
     let d = depth + 1;
@@ -292,14 +307,37 @@ pub fn eval_real_budgeted(
             }
         }
         Expr::Mul(v) => {
+            // Combine `exp(a) * exp(b)` exponents in log space so `exp(-800) * exp(400) * exp(400)` = `1`
+            // instead of silently underflowing `exp(-800)` to `0.0`!
             let mut prod = 1.0;
+            let mut exp_sum = 0.0;
+            let mut has_exp = false;
             let mut had_inf = false;
             for a in v {
+                if let Expr::Func {
+                    kind: FuncKind::Exp,
+                    args,
+                } = a
+                {
+                    if args.len() == 1 {
+                        let e_arg = eval_real_budgeted(&args[0], env, d, max_depth, budget)?;
+                        exp_sum += e_arg;
+                        has_exp = true;
+                        continue;
+                    }
+                }
                 let x = eval_real_budgeted(a, env, d, max_depth, budget)?;
                 if x.is_infinite() {
                     had_inf = true;
                 }
                 prod *= x;
+            }
+            if has_exp {
+                let ev = exp_sum.exp();
+                if ev.is_infinite() && !exp_sum.is_infinite() {
+                    return None;
+                }
+                prod *= ev;
             }
             if prod.is_nan() || (!had_inf && !prod.is_finite()) {
                 None
@@ -518,7 +556,7 @@ pub fn eval_complex_budgeted(
     max_depth: usize,
     budget: &mut EvalBudget,
 ) -> Option<Complex64> {
-    if depth > max_depth || !budget.tick() {
+    if depth > max_depth || depth == usize::MAX || !budget.tick() {
         return None;
     }
     let d = depth + 1;
@@ -984,10 +1022,10 @@ fn eval_dual_budgeted(
             if v.v == 0.0 {
                 return DualEval::NonDiff;
             }
-            Dual {
-                v: u.v / v.v,
-                d: (u.d * v.v - u.v * v.d) / (v.v * v.v),
-            }
+            // Scaled quotient rule avoids `v.v * v.v` overflow (e.g. `d/dx((x/1e200)*1e200)`)!
+            let q = u.v / v.v;
+            let dq = (u.d - q * v.d) / v.v;
+            Dual { v: q, d: dq }
         }
         Expr::Pow(a, b) => {
             let u = try_dual!(eval_dual_budgeted(a, diff_var, env, d, max_depth, budget));
@@ -1014,6 +1052,49 @@ fn eval_dual_budgeted(
             } else {
                 return DualEval::NonDiff;
             }
+        }
+        Expr::Func {
+            kind: FuncKind::Cbrt,
+            args,
+        } if args.len() == 1 => {
+            // Check real-domain identity `cbrt(u^3) == u` BEFORE evaluating `u^3` (prevents overflow AND O(2^n) re-eval)!
+            if let Expr::Pow(inner_base, inner_exp) = &args[0] {
+                if matches!(inner_exp.as_ref(), Expr::Int(n) if *n == BigInt::from(3)) {
+                    return eval_dual_budgeted(inner_base, diff_var, env, d, max_depth, budget);
+                }
+            }
+            let u = try_dual!(eval_dual_budgeted(&args[0], diff_var, env, d, max_depth, budget));
+            if u.v == 0.0 {
+                return DualEval::NonDiff;
+            }
+            let cv = u.v.cbrt();
+            Dual {
+                v: cv,
+                d: u.d / (3.0 * cv * cv),
+            }
+        }
+        Expr::Func {
+            kind: kind @ (FuncKind::Max | FuncKind::Min),
+            args,
+        } if !args.is_empty() => {
+            // Cusp-aware dual evaluation for `max(...)` / `min(...)`: reject ties with differing slopes!
+            let is_max = matches!(kind, FuncKind::Max);
+            let mut best = try_dual!(eval_dual_budgeted(&args[0], diff_var, env, d, max_depth, budget));
+            let mut tie_non_diff = false;
+            for a in &args[1..] {
+                let cur = try_dual!(eval_dual_budgeted(a, diff_var, env, d, max_depth, budget));
+                let better = if is_max { cur.v > best.v } else { cur.v < best.v };
+                if better {
+                    best = cur;
+                    tie_non_diff = false;
+                } else if cur.v == best.v && cur.d != best.d {
+                    tie_non_diff = true;
+                }
+            }
+            if tie_non_diff {
+                return DualEval::NonDiff;
+            }
+            best
         }
         Expr::Func { kind, args } if args.len() == 1 => {
             let u = try_dual!(eval_dual_budgeted(&args[0], diff_var, env, d, max_depth, budget));
@@ -1140,25 +1221,6 @@ fn eval_dual_budgeted(
                         d: u.d / (2.0 * sv),
                     }
                 }
-                FuncKind::Cbrt => {
-                    // Real-domain identity: `cbrt(u^3) == u` everywhere on R (including u == 0!).
-                    if let Expr::Pow(inner_base, inner_exp) = &args[0] {
-                        if matches!(inner_exp.as_ref(), Expr::Int(n) if *n == BigInt::from(3)) {
-                            return eval_dual_budgeted(
-                                inner_base, diff_var, env, d, max_depth, budget,
-                            );
-                        }
-                    }
-                    // At u.v == 0 for non-cubic arguments (e.g. `cbrt(x)` at x=0), derivative is infinite!
-                    if u.v == 0.0 {
-                        return DualEval::NonDiff;
-                    }
-                    let cv = u.v.cbrt();
-                    Dual {
-                        v: cv,
-                        d: u.d / (3.0 * cv * cv),
-                    }
-                }
                 FuncKind::Abs => {
                     if u.v > 0.0 {
                         Dual { v: u.v, d: u.d }
@@ -1261,10 +1323,13 @@ pub fn eval_derivative_real_budgeted(
             DualEval::NonDiff => return None,
             DualEval::Unsupported => {}
         }
-        // Fallback to 4th-order central difference ONLY for eligible unsupported ops (e.g. Sum/Integral/UndefinedFunc)
+        // Fallback for eligible unsupported ops (e.g. Sum/Integral/UndefinedFunc):
+        // require left and right one-sided derivatives to agree so cusps never evaluate to 0!
         let x0 = *env.get(var)?;
         let h = 1e-4 * x0.abs().max(1.0);
         let mut e = env.clone();
+        e.insert(var.to_string(), x0);
+        let f0 = eval_real_budgeted(body, &e, depth + 1, max_depth, budget)?;
         e.insert(var.to_string(), x0 - 2.0 * h);
         let fm2 = eval_real_budgeted(body, &e, depth + 1, max_depth, budget)?;
         e.insert(var.to_string(), x0 - h);
@@ -1273,12 +1338,22 @@ pub fn eval_derivative_real_budgeted(
         let fp1 = eval_real_budgeted(body, &e, depth + 1, max_depth, budget)?;
         e.insert(var.to_string(), x0 + 2.0 * h);
         let fp2 = eval_real_budgeted(body, &e, depth + 1, max_depth, budget)?;
+        let d_left = (3.0 * f0 - 4.0 * fm1 + fm2) / (2.0 * h);
+        let d_right = (-3.0 * f0 + 4.0 * fp1 - fp2) / (2.0 * h);
+        if !d_left.is_finite()
+            || !d_right.is_finite()
+            || (d_left - d_right).abs() > 1e-3 * d_left.abs().max(d_right.abs()).max(1.0)
+        {
+            return None;
+        }
         let res = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * h);
         return if res.is_finite() { Some(res) } else { None };
     }
     if order == 2 {
+        // Require the 1st derivative to exist at the center point (rejects `d^2/dx^2 |x|` at `x=0`!)
+        let _ = eval_derivative_real_budgeted(body, var, 1, env, depth + 1, max_depth, budget)?;
         let x0 = *env.get(var)?;
-        let h = 1e-3 * x0.abs().max(1.0);
+        let h = 1e-4 * x0.abs().clamp(1.0, 4.0);
         let mut e = env.clone();
         e.insert(var.to_string(), x0 - 2.0 * h);
         let dm2 = eval_derivative_real_budgeted(body, var, 1, &e, depth + 1, max_depth, budget)?;
@@ -1292,6 +1367,7 @@ pub fn eval_derivative_real_budgeted(
         return if res.is_finite() { Some(res) } else { None };
     }
     if order <= 4 {
+        let _ = eval_derivative_real_budgeted(body, var, order - 1, env, depth + 1, max_depth, budget)?;
         let x0 = *env.get(var)?;
         let h = 1e-3 * x0.abs().max(1.0);
         let mut e = env.clone();
@@ -1563,21 +1639,44 @@ pub fn eval_limit_real_budgeted(
 
     let one_sided = |local: &mut HashMap<String, f64>, side: f64, budget: &mut EvalBudget| -> Option<f64> {
         let run_seq = |start: f64, ratio: f64, local: &mut HashMap<String, f64>, budget: &mut EvalBudget| -> Option<f64> {
-            let mut vals = Vec::with_capacity(12);
-            let mut h = start;
-            for _ in 0..12 {
-                if let Some(v) = eval_at(local, pt + side * h, budget) {
-                    if v.is_finite() {
+            // Stay in [~3e-6, ~0.1] * scale to avoid catastrophic cancellation in `(1-cos(h))/h^2`
+            // while still reaching `> 1e5` for `1/x` as `x -> 0+`, and reject collapsed steps or invalid tails!
+            let base_scale = pt.abs().max(1.0);
+            let mut vals = Vec::with_capacity(9);
+            let mut h = start * base_scale;
+            let mut prev_x: Option<f64> = None;
+            let mut invalid_tail = 0usize;
+            for _ in 0..9 {
+                let x = pt + side * h;
+                if x == pt || (x - pt).signum() != side.signum() {
+                    break;
+                }
+                if let Some(px) = prev_x {
+                    if (x - pt).abs() >= (px - pt).abs() {
+                        break;
+                    }
+                }
+                prev_x = Some(x);
+                match eval_at(local, x, budget) {
+                    Some(v) if v.is_finite() => {
                         vals.push(v);
+                        invalid_tail = 0;
+                    }
+                    _ => {
+                        invalid_tail += 1;
                     }
                 }
                 h *= ratio;
             }
+            // Reject if the closest samples to `pt` are undefined (not a domain accumulation point!)
+            if invalid_tail >= 2 {
+                return None;
+            }
             extrapolate_sequence(&vals)
         };
-        // Two incommensurate irrational-like ratios prevent aliasing oscillatory limits like `cos(2*pi/x)`!
-        let a = run_seq(0.1371, 0.1337, local, budget)?;
-        let b = run_seq(0.0913, 0.1519, local, budget)?;
+        // Two incommensurate ratios prevent aliasing oscillatory limits like `cos(2*pi/x)`!
+        let a = run_seq(0.1171, 0.2737, local, budget)?;
+        let b = run_seq(0.0813, 0.3119, local, budget)?;
         let agreed = agree_limits(a, b)?;
         // Never classify a function with a finite value at `pt` (e.g. `1/(x^2 + 10^{-20})` at `x=0`) as +/-infinity!
         if agreed.is_infinite() {
@@ -1613,8 +1712,15 @@ fn agree_limits(a: f64, b: f64) -> Option<f64> {
     if !a.is_finite() || !b.is_finite() {
         return None;
     }
-    if (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0) {
-        Some(0.5 * (a + b))
+    if a == b {
+        return Some(a);
+    }
+    // Use scale-relative tolerance (never average opposite-sign +/-1e-5 into 0!) and overflow-safe mean!
+    let mag = a.abs().max(b.abs());
+    let tol = (1e-4 * mag).max(1e-9);
+    if (a - b).abs() <= tol {
+        let mid = a + 0.5 * (b - a);
+        if mid.is_finite() { Some(mid) } else { None }
     } else {
         None
     }
@@ -1651,8 +1757,10 @@ fn extrapolate_sequence(vals: &[f64]) -> Option<f64> {
     let d2 = (v3 - v2).abs();
     let scale = v3.abs().max(1.0);
 
-    // Require genuine monotonic-ish contraction across 3 differences (rejects oscillatory sequences!)
-    if d2 <= 1e-3 * scale && d2 <= d1 * 1.05 + 1e-12 && d1 <= d0 * 1.1 + 1e-12 {
+    // Require genuine monotonic-ish contraction across 3 differences (rejects oscillatory sequences!),
+    // with a tight plateau tolerance (1e-5 * scale) when all 4 terminal samples have already stabilized.
+    let stabilized = d0 <= 1e-4 * scale && d1 <= 1e-5 * scale && d2 <= 1e-5 * scale;
+    if stabilized || (d2 <= 1e-3 * scale && d2 <= d1 * 1.05 + 1e-12 && d1 <= d0 * 1.1 + 1e-12) {
         let denom = v3 - 2.0 * v2 + v1;
         if denom.abs() > 1e-14 {
             let aitken = v3 - (v3 - v2) * (v3 - v2) / denom;
@@ -1752,17 +1860,17 @@ pub fn float_rounded_eq(a: f64, b: f64, places: i32) -> bool {
     }
     let scale = 10_f64.powi(places);
     if !scale.is_finite() || scale == 0.0 {
-        return (a - b).abs() < 1e-12;
+        return a == b;
     }
     let mag = a.abs().max(b.abs());
-    // When magnitude * scale exceeds f64's exact integer precision (~2^53), avoid losing precision
-    // on numbers like `1e12` vs `1e12 + 1` (P1-11): only use tight ULP-level tolerance (1e-14)
-    // when mag itself is too large for decimal places, otherwise compare `|a - b| < 0.5 / scale`.
+    // When magnitude * scale exceeds f64's exact precision, never introduce a loose relative tolerance
+    // that conflates distinguishable integers like `1e16` vs `1e16 + 2`!
     if mag * scale > 1e14 {
-        if mag > 1e15 {
-            return (a - b).abs() <= 1e-14 * mag;
+        let half_step = 0.5 / scale;
+        if mag > 1e15 && half_step < 1.0 {
+            return a == b;
         }
-        return (a - b).abs() < 0.5 / scale;
+        return (a - b).abs() < half_step;
     }
     let ra = (a * scale).round();
     let rb = (b * scale).round();

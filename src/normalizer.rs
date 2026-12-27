@@ -44,7 +44,7 @@ static INF_WORD_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(^|[^\\a-zA-Z])inf($|[^a-zA-Z])").unwrap());
 
 static UNIT_SUPERSCRIPT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\\(?:text|mbox)\{[^{}]*\}(?:\^\d|\{\^\d\})?\s*$").unwrap());
+    Lazy::new(|| Regex::new(r"\\(?:text|mbox)\{([^{}]*)\}(?:\^\d|\{\^\d\}|\^\{\d+\})?\s*$").unwrap());
 
 static UNITS_RE: Lazy<Regex> = Lazy::new(|| {
     // Longest-first / comprehensive unit list matching math_normalization.py
@@ -60,7 +60,7 @@ static UNITS_RE: Lazy<Regex> = Lazy::new(|| {
         "cu . m",
         "sq . m",
         "sq m",
-        "cm 2",
+        r"cm\s+2",
         "p . m",
         "a . m",
         "rs .",
@@ -321,16 +321,25 @@ pub fn extract_boxed_content(text: &str, mode: BoxedMode) -> String {
     results.join(",")
 }
 
-/// Remove unescaped `"` and `'` characters.
+/// Remove unescaped `"` and quoting `'` characters while preserving mathematical primes (`f'(x)`, `x''`).
 fn strip_unescaped_quotes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_bs = false;
+    let mut prev_ch: Option<char> = None;
     for ch in s.chars() {
-        if (ch == '"' || ch == '\'') && !prev_bs {
+        if ch == '"' && !prev_bs {
             prev_bs = false;
             continue;
         }
+        if ch == '\'' && !prev_bs {
+            let is_prime = prev_ch.is_some_and(|p| p.is_ascii_alphabetic() || matches!(p, ')' | ']' | '}' | '\''));
+            if !is_prime {
+                prev_bs = false;
+                continue;
+            }
+        }
         prev_bs = ch == '\\' && !prev_bs;
+        prev_ch = Some(ch);
         out.push(ch);
     }
     out
@@ -367,7 +376,7 @@ fn fix_matrix_triple_slashes(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if i + 3 < bytes.len()
-            && matches!(bytes[i], b'-' | b'+' | b'&' | b'{' | b'(' | b' ')
+            && matches!(bytes[i], b'-' | b'+' | b'&' | b'{' | b'(')
             && bytes[i + 1] == b'\\'
             && bytes[i + 2] == b'\\'
             && bytes[i + 3].is_ascii_alphabetic()
@@ -416,6 +425,34 @@ fn replace_backslash_space(s: &str) -> String {
     out
 }
 
+/// Consume one TeX argument token (balanced `{...}`, `\cmd`, or single char) starting after leading whitespace.
+fn take_tex_arg(s: &str) -> Option<(&str, &str, bool)> {
+    let t = s.trim_start();
+    let bytes = t.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'{' {
+        let close = find_matching_brace(bytes, 0, bytes.len())?;
+        return Some((&t[..=close], &t[close + 1..], true));
+    }
+    if bytes[0] == b'\\' {
+        let rest = &t[1..];
+        let cmd_len = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let take = if cmd_len > 0 {
+            1 + cmd_len
+        } else {
+            1 + rest.chars().next().map_or(0, |c| c.len_utf8())
+        };
+        return Some((&t[..take], &t[take..], false));
+    }
+    let ch = t.chars().next()?;
+    let len = ch.len_utf8();
+    Some((&t[..len], &t[len..], false))
+}
+
 fn fix_fracs(text: &str) -> String {
     if !text.contains("\\frac") {
         return text.to_string();
@@ -429,32 +466,37 @@ fn fix_fracs(text: &str) -> String {
     for part in &parts[1..] {
         let trimmed = part.trim_start();
         out.push_str("\\frac");
-        let chars: Vec<char> = trimmed.chars().collect();
-        if chars.is_empty() {
+        let Some((arg1, rest1, braced1)) = take_tex_arg(trimmed) else {
             return text.to_string();
-        }
-        if chars[0] == '{' {
-            out.push_str(trimmed);
-        } else if chars.len() < 2 {
-            return text.to_string();
-        } else {
-            let a = chars[0];
-            let b = chars[1];
-            out.push('{');
-            out.push(a);
-            out.push('}');
-            if b != '{' {
+        };
+        if braced1 {
+            out.push_str(arg1);
+            let r1_trim = rest1.trim_start();
+            if r1_trim.starts_with('{') {
+                out.push_str(r1_trim);
+            } else if let Some((arg2, rest2, _)) = take_tex_arg(r1_trim) {
                 out.push('{');
-                out.push(b);
+                out.push_str(arg2);
                 out.push('}');
-                for &c in &chars[2..] {
-                    out.push(c);
-                }
+                out.push_str(rest2);
             } else {
-                for &c in &chars[1..] {
-                    out.push(c);
-                }
+                out.push_str(rest1);
             }
+        } else {
+            let Some((arg2, rest2, braced2)) = take_tex_arg(rest1) else {
+                return text.to_string();
+            };
+            out.push('{');
+            out.push_str(arg1);
+            out.push('}');
+            if braced2 {
+                out.push_str(arg2);
+            } else {
+                out.push('{');
+                out.push_str(arg2);
+                out.push('}');
+            }
+            out.push_str(rest2);
         }
     }
     out
@@ -471,22 +513,50 @@ fn fix_sqrt(text: &str) -> String {
         let trimmed = part.trim_start();
         let mut chars = trimmed.chars();
         if let Some(first) = chars.next() {
-            if first != '{' && first != '[' {
+            if first == '(' {
+                let mut depth = 0usize;
+                let mut close_idx = None;
+                for (idx, c) in trimmed.char_indices() {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(ci) = close_idx {
+                    out.push_str("\\sqrt{");
+                    out.push_str(&trimmed[1..ci]);
+                    out.push('}');
+                    out.push_str(&trimmed[ci + 1..]);
+                } else {
+                    out.push_str("\\sqrt");
+                    out.push_str(trimmed);
+                }
+            } else if first != '{' && first != '[' {
                 if first == '\\' {
-                    // Consume a full LaTeX control sequence (e.g. `\sqrt\pi` -> `\sqrt{\pi}`)
                     let rest = chars.as_str();
                     let cmd_len = rest
                         .find(|c: char| !c.is_ascii_alphabetic())
                         .unwrap_or(rest.len());
-                    let take = if cmd_len > 0 {
-                        cmd_len
+                    let cmd = &rest[..cmd_len];
+                    if matches!(cmd, "frac" | "dfrac" | "tfrac" | "sqrt" | "binom") {
+                        out.push_str("\\sqrt ");
+                        out.push_str(trimmed);
                     } else {
-                        rest.chars().next().map_or(0, |c| c.len_utf8())
-                    };
-                    out.push_str("\\sqrt{\\");
-                    out.push_str(&rest[..take]);
-                    out.push('}');
-                    out.push_str(&rest[take..]);
+                        let take = if cmd_len > 0 {
+                            cmd_len
+                        } else {
+                            rest.chars().next().map_or(0, |c| c.len_utf8())
+                        };
+                        out.push_str("\\sqrt{\\");
+                        out.push_str(&rest[..take]);
+                        out.push('}');
+                        out.push_str(&rest[take..]);
+                    }
                 } else {
                     out.push_str("\\sqrt{");
                     out.push(first);
@@ -523,21 +593,31 @@ fn fix_a_slash_b(text: &str) -> String {
     text.to_string()
 }
 
-/// Split on top-level `=` (not `<=`, `>=`, `!=`, `\=`) and return the last part when there are > 2 parts
-/// and no commas/semicolons. Matches `parser.py::get_last_eq`.
+/// Split on top-level `=` (at brace/paren/bracket depth 0, not `<=`, `>=`, `!=`, `\=`) and return
+/// the last part when there are >= 2 top-level `=` and no commas/semicolons. Matches `parser.py::get_last_eq`.
 pub fn get_last_eq(latex: &str) -> &str {
     if latex.contains(',') || latex.contains(';') {
         return latex;
     }
     let bytes = latex.as_bytes();
     let mut positions = Vec::new();
+    let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'=' {
-            let prev = if i > 0 { bytes[i - 1] } else { 0 };
-            if !matches!(prev, b'\\' | b'<' | b'!' | b'>' | b'=') {
-                positions.push(i);
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
             }
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                if !matches!(prev, b'\\' | b'<' | b'!' | b'>' | b'=') {
+                    positions.push(i);
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -549,28 +629,42 @@ pub fn get_last_eq(latex: &str) -> &str {
     }
 }
 
-/// Fast check: returns true only if some `\frac` in `s` (including nested ones) is NOT
-/// immediately followed by `{...}{`.
+/// Strictly O(n) single-pass check: returns true iff any `\frac` (including nested) is NOT
+/// immediately followed by a balanced `{...}{`.
 fn has_malformed_frac(s: &str) -> bool {
     let bytes = s.as_bytes();
     let n = bytes.len();
-    let mut pos = 0;
-    while let Some(rel) = s[pos..].find("\\frac") {
-        let after = pos + rel + 5;
-        if after >= n || bytes[after] != b'{' {
-            return true;
+    let mut stack: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'\\' {
+            if i + 5 <= n && &bytes[i..i + 5] == b"\\frac" {
+                let after = i + 5;
+                if after >= n || bytes[after] != b'{' {
+                    return true;
+                }
+                stack.push(true);
+                i = after + 1;
+                continue;
+            }
+            i += 2;
+            continue;
         }
-        let Some(close1) = find_matching_brace(bytes, after, n) else {
-            return true;
-        };
-        let next = close1 + 1;
-        if next >= n || bytes[next] != b'{' {
-            return true;
+        if bytes[i] == b'{' {
+            stack.push(false);
+        } else if bytes[i] == b'}' {
+            if let Some(is_frac_num) = stack.pop() {
+                if is_frac_num {
+                    let next = i + 1;
+                    if next >= n || bytes[next] != b'{' {
+                        return true;
+                    }
+                }
+            }
         }
-        // Advance into the numerator body so nested `\frac{\frac12}{3}` is also inspected.
-        pos = after + 1;
+        i += 1;
     }
-    false
+    stack.into_iter().any(|is_frac| is_frac)
 }
 
 /// Fast check: returns true only if some `\sqrt` in `s` is NOT followed by `{` or `[`.
@@ -718,7 +812,7 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
                 } else if caps.name("comma").is_some() {
                     ","
                 } else if caps.name("and_or_text").is_some() {
-                    ","
+                    ", "
                 } else if caps.name("dot").is_some() {
                     " "
                 } else if caps.name("pct_text").is_some() {
@@ -737,10 +831,10 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
             }
         }
 
-        // Replace standalone `and`/`or` (outside alphabetic words) with `,`
+        // Replace standalone `and`/`or` (outside alphabetic words) with `, ` (with space so `1 and 234` != `1234`!)
         if text.contains("and") || text.contains("or") {
             for _ in 0..2 {
-                match AND_OR_WORD_RE.replace_all(&text, "$1,$3") {
+                match AND_OR_WORD_RE.replace_all(&text, "$1, $3") {
                     Cow::Owned(next) if next != text => text = Cow::Owned(next),
                     _ => break,
                 }
@@ -757,7 +851,14 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
         }
 
         if text.contains("\\\\") {
-            if !text.contains("matrix") && !text.contains("array") && !text.contains("cases") {
+            let is_multirow_env = text.contains("matrix")
+                || text.contains("array")
+                || text.contains("cases")
+                || text.contains("align")
+                || text.contains("gather")
+                || text.contains("eqnarray")
+                || text.contains("multline");
+            if !is_multirow_env {
                 text = Cow::Owned(fix_doubled_command_slashes(&text));
             } else {
                 text = Cow::Owned(fix_matrix_triple_slashes(&text));
@@ -776,9 +877,13 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
         if (text.contains("\\text{") || text.contains("\\mbox{"))
             && UNIT_SUPERSCRIPT_RE.is_match(&text)
         {
-            if let Some(m) = UNIT_SUPERSCRIPT_RE.find(&text) {
+            if let Some(caps) = UNIT_SUPERSCRIPT_RE.captures(&text) {
+                let m = caps.get(0).unwrap();
+                let inner = caps.get(1).map_or("", |c| c.as_str()).trim();
+                // Preserve mathematical constants & operators like `2\mathrm{i}`, `2\text{e}`!
+                let is_math_const_or_var = matches!(inner, "i" | "e" | "I" | "E" | "Re" | "Im");
                 let prefix = text[..m.start()].trim();
-                if !prefix.is_empty() {
+                if !is_math_const_or_var && !prefix.is_empty() {
                     let last_ch = prefix.chars().last().unwrap_or(' ');
                     if !matches!(last_ch, '{' | '(' | '[' | '+' | '-' | '*' | '/' | '=' | ',') {
                         text = Cow::Owned(prefix.to_string());
@@ -787,13 +892,13 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
             }
         }
 
-        // Only run units regex if the trimmed string ends with an ASCII letter, `.`, or `"cm 2"`
+        // Only run units regex if the trimmed string ends with an ASCII letter, `.`, or `cm ... 2`
         let trimmed_end = text.trim_end();
         if trimmed_end
             .as_bytes()
             .last()
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'.')
-            || trimmed_end.ends_with("cm 2")
+            || (trimmed_end.ends_with('2') && trimmed_end.contains("cm"))
         {
             for _ in 0..2 {
                 match UNITS_RE.replace(&text, "$prefix") {

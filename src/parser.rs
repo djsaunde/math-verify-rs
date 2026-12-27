@@ -481,10 +481,16 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Trailing postfix after power like `x^2!` or `(1/2)%`
+        // Trailing postfix after power like `x^2!` or `(1/2)%` (with depth enforcement!)
+        let mut post_chain = 0usize;
         while matches!(self.peek(), Some(Token::Bang | Token::Percent | Token::Degree)) {
             match self.next() {
                 Some(Token::Bang) => {
+                    post_chain += 1;
+                    if self.depth + post_chain > self.budget.max_depth {
+                        self.leave();
+                        return Err(ParseError::BudgetExceeded("max_depth"));
+                    }
                     self.bump_node()?;
                     base = Expr::Func {
                         kind: FuncKind::Factorial,
@@ -492,6 +498,11 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some(Token::Percent) => {
+                    post_chain += 1;
+                    if self.depth + post_chain > self.budget.max_depth {
+                        self.leave();
+                        return Err(ParseError::BudgetExceeded("max_depth"));
+                    }
                     self.bump_node()?;
                     base = Expr::Percent(Box::new(base));
                 }
@@ -779,7 +790,10 @@ impl<'a> Parser<'a> {
                 if let Some((var, order, inline_body)) = match_derivative_frac(&num, &den) {
                     let body = if let Some(b) = inline_body {
                         b
-                    } else if self.peek().is_some_and(can_start_implicit_mul) {
+                    } else if self
+                        .peek()
+                        .is_some_and(|t| can_start_implicit_mul(t) || matches!(t, Token::Pipe))
+                    {
                         self.parse_mul()?
                     } else {
                         return Err(ParseError::UnexpectedEof);
@@ -932,9 +946,16 @@ impl<'a> Parser<'a> {
                     self.next();
                     if matches!(self.peek(), Some(Token::LBrace)) {
                         self.next();
-                        if let Some(Token::Ident(v)) = self.peek().cloned() {
-                            self.next();
-                            var = v;
+                        match self.peek().cloned() {
+                            Some(Token::Ident(v)) => {
+                                self.next();
+                                var = v;
+                            }
+                            Some(Token::Cmd(c)) if is_known_latex_symbol_cmd(&c) => {
+                                self.next();
+                                var = c;
+                            }
+                            _ => {}
                         }
                         if matches!(self.peek(), Some(Token::To)) {
                             self.next();
@@ -1423,7 +1444,12 @@ impl<'a> Parser<'a> {
                 sub.depth = self.depth;
                 sub.nodes = self.nodes;
                 sub.bound_vars = self.bound_vars.clone();
-                let expr = sub.parse_relation()?;
+                let expr = sub.parse_top_level()?;
+                if sub.pos != sub_slice.len() {
+                    return Err(ParseError::InvalidSyntax(
+                        "unconsumed alignment row tokens".into(),
+                    ));
+                }
                 self.nodes = sub.nodes;
                 if starts_with_eq {
                     if let Some(Expr::Relation {
@@ -1566,15 +1592,15 @@ fn can_start_implicit_mul(tok: &Token) -> bool {
 fn is_positive_int_fraction(e: &Expr) -> bool {
     match e {
         Expr::Div(num, den) => {
-            matches!(&**num, Expr::Int(a) if a > &BigInt::from(0))
-                && matches!(&**den, Expr::Int(b) if b > &BigInt::from(0))
+            matches!((&**num, &**den), (Expr::Int(a), Expr::Int(b)) if a > &BigInt::from(0) && b > a)
         }
         _ => false,
     }
 }
 
 fn is_likely_function_name(name: &str) -> bool {
-    matches!(name, "f" | "g" | "h" | "p" | "q" | "F" | "G" | "H" | "P" | "Q" | "W")
+    let base = name.trim_end_matches('\'');
+    matches!(base, "f" | "g" | "h" | "p" | "q" | "F" | "G" | "H" | "P" | "Q" | "W")
 }
 
 fn is_known_latex_symbol_cmd(cmd: &str) -> bool {
@@ -1685,10 +1711,16 @@ fn match_derivative_frac(num: &Expr, den: &Expr) -> Option<(String, u32, Option<
     None
 }
 
-/// Extract trailing differential `dx` (or `dt`, `du`) from an integral body like `x^2 * d * x` -> `(x^2, Some("x"))`,
-/// or `\frac{dx}{x}` -> `(\frac{1}{x}, Some("x"))`.
+/// Extract trailing differential `dx` (or `dt`, `du`) from an integral body iteratively (O(d), stack-safe!).
 fn split_integral_differential(body: Expr) -> (Expr, Option<String>) {
-    match body {
+    // Walk down any left-nested `Div(num, den)` iteratively so deep chains never overflow the stack.
+    let mut dens: Vec<Box<Expr>> = Vec::new();
+    let mut cur = body;
+    while let Expr::Div(num, den) = cur {
+        dens.push(den);
+        cur = *num;
+    }
+    let (mut inner, var) = match cur {
         Expr::Mul(mut factors) if factors.len() >= 2 => {
             let n = factors.len();
             if matches!(&factors[n - 2], Expr::Symbol(s) if s == "d") {
@@ -1700,30 +1732,29 @@ fn split_integral_differential(body: Expr) -> (Expr, Option<String>) {
                         1 => factors.pop().unwrap(),
                         _ => Expr::Mul(factors),
                     };
-                    return (integrand, Some(v));
+                    (integrand, Some(v))
+                } else {
+                    (Expr::Mul(factors), None)
                 }
-            }
-            (Expr::Mul(factors), None)
-        }
-        Expr::Div(num, den) => {
-            // Handle `\int \frac{dx}{x}` or `\int \frac{x dx}{x^2+1}`
-            let (new_num, var) = split_integral_differential(*num);
-            if var.is_some() {
-                (Expr::Div(Box::new(new_num), den), var)
             } else {
-                (Expr::Div(Box::new(new_num), den), None)
+                (Expr::Mul(factors), None)
             }
         }
-        other => {
-            // Infer variable if there is a unique free symbol
-            let free = other.free_symbols();
-            let inferred = if free.len() == 1 {
-                free.into_iter().next()
-            } else {
-                None
-            };
-            (other, inferred)
-        }
+        other => (other, None),
+    };
+    while let Some(den) = dens.pop() {
+        inner = Expr::Div(Box::new(inner), den);
+    }
+    if var.is_some() {
+        (inner, var)
+    } else {
+        let free = inner.free_symbols();
+        let inferred = if free.len() == 1 {
+            free.into_iter().next()
+        } else {
+            None
+        };
+        (inner, inferred)
     }
 }
 

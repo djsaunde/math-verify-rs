@@ -56,16 +56,22 @@ pub fn verify_items_checked(
                 }
                 return Ok(true);
             }
-            if eb.timed_out {
+            if eb.is_timed_out() {
                 return Err(());
             }
         }
+    }
+    if eb.is_timed_out() {
+        return Err(());
     }
     Ok(false)
 }
 
 pub fn compare_single_item(gold: &ParsedItem, target: &ParsedItem, cfg: &VerifyConfig) -> bool {
     let mut eb = EvalBudget::from_config(&cfg.budget, cfg.deadline);
+    if eb.is_timed_out() {
+        return false;
+    }
     compare_single_item_budgeted(gold, target, cfg, &mut eb)
 }
 
@@ -75,6 +81,9 @@ fn compare_single_item_budgeted(
     cfg: &VerifyConfig,
     eb: &mut EvalBudget,
 ) -> bool {
+    if eb.is_timed_out() {
+        return false;
+    }
     match (gold, target) {
         (ParsedItem::Expr(g), ParsedItem::Expr(t)) => {
             expr_eq_inner(g, t, cfg, 0, !cfg.strict, eb)
@@ -137,6 +146,36 @@ pub fn expr_eq(gold_in: &Expr, pred_in: &Expr, cfg: &VerifyConfig, depth: usize)
     expr_eq_inner(gold_in, pred_in, cfg, depth, !cfg.strict && depth == 0, &mut eb)
 }
 
+fn has_explicit_undefined_op(expr: &Expr) -> bool {
+    match expr {
+        Expr::Div(_, b) if b.is_zero() => true,
+        Expr::Func {
+            kind: FuncKind::Gamma,
+            args,
+        } if args.len() == 1 => {
+            if let Some(v) = eval_real_const_budgeted(&args[0], 32, &mut EvalBudget::unlimited_steps(256)) {
+                v <= 0.0 && v.fract() == 0.0
+            } else {
+                false
+            }
+        }
+        Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => has_explicit_undefined_op(a),
+        Expr::Add(v) | Expr::Mul(v) | Expr::Tuple(v) | Expr::FiniteSet(v) | Expr::And(v) => {
+            v.iter().any(has_explicit_undefined_op)
+        }
+        Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) => {
+            has_explicit_undefined_op(a) || has_explicit_undefined_op(b)
+        }
+        Expr::Relation { lhs, rhs, .. } => {
+            has_explicit_undefined_op(lhs) || has_explicit_undefined_op(rhs)
+        }
+        Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+            args.iter().any(has_explicit_undefined_op)
+        }
+        _ => false,
+    }
+}
+
 fn expr_eq_inner(
     gold_in: &Expr,
     pred_in: &Expr,
@@ -145,12 +184,16 @@ fn expr_eq_inner(
     allow_rename: bool,
     eb: &mut EvalBudget,
 ) -> bool {
-    if depth > cfg.budget.max_depth || !eb.tick() {
+    if depth > cfg.budget.max_depth || depth == usize::MAX || eb.is_timed_out() || !eb.tick() {
         return false;
     }
 
-    // Fast path before cloning: reject NaN/zoo anywhere in AST, and accept identical clean trees (P0-09, P3-02)
-    if gold_in.contains_nan_or_zoo() || pred_in.contains_nan_or_zoo() {
+    // Fast path before cloning: reject NaN/zoo/explicit 1/0/Gamma(-k) anywhere in AST (P0-09, #69)
+    if gold_in.contains_nan_or_zoo()
+        || pred_in.contains_nan_or_zoo()
+        || has_explicit_undefined_op(gold_in)
+        || has_explicit_undefined_op(pred_in)
+    {
         return false;
     }
     if gold_in == pred_in {
@@ -162,25 +205,46 @@ fn expr_eq_inner(
     let mut pred: Cow<'_, Expr> = Cow::Borrowed(pred_in);
 
     // 1. Non-strict variable renaming (`f(x) == f(y)`, `(x, y) == (b, a)` when `strict=False`).
-    // Performed ONCE at top-level so `<x, x>` vs `<a, b>` cannot invent inconsistent per-element renamings (P1-05).
+    // Never rename bare known English textual answers (`odd` vs `even`, `yes` vs `no`),
+    // and when `g_vars == p_vars`, try identity first so unordered sets `{(x,1),(y,2)} == {(y,2),(x,1)}` aren't scrambled!
     if allow_rename {
-        let g_vars: Vec<String> = gold.free_symbols().into_iter().collect();
-        let p_vars: Vec<String> = pred.free_symbols().into_iter().collect();
-        if !g_vars.is_empty() && g_vars.len() == p_vars.len() {
-            let map = infer_symbol_bijection(&gold, &pred, p_vars.len()).unwrap_or_else(|| {
-                if g_vars != p_vars {
-                    p_vars.into_iter().zip(g_vars.into_iter()).collect()
-                } else {
-                    HashMap::new()
+        let bare_known_text = matches!(gold.as_ref(), Expr::Symbol(s) if is_known_text_word(s))
+            || matches!(pred.as_ref(), Expr::Symbol(s) if is_known_text_word(s));
+        if !bare_known_text {
+            let g_vars: Vec<String> = gold.free_symbols().into_iter().collect();
+            let p_vars: Vec<String> = pred.free_symbols().into_iter().collect();
+            if !g_vars.is_empty() && g_vars.len() == p_vars.len() {
+                if g_vars == p_vars && expr_eq_inner(gold_in, pred_in, cfg, d, false, eb) {
+                    return true;
                 }
-            });
-            if !map.is_empty() && map.iter().any(|(k, v)| k != v) {
-                pred = Cow::Owned(pred.substitute_symbols(&map));
+                let map = infer_symbol_bijection(&gold, &pred, p_vars.len()).unwrap_or_else(|| {
+                    if g_vars != p_vars {
+                        p_vars.into_iter().zip(g_vars.into_iter()).collect()
+                    } else {
+                        HashMap::new()
+                    }
+                });
+                if !map.is_empty() && map.iter().any(|(k, v)| k != v) {
+                    pred = Cow::Owned(pred.substitute_symbols(&map));
+                }
             }
         }
     }
 
-    // 2. Assignment & equation chain unwrapping (asymmetric, matching grader.py)
+    // 2. Relation-to-set conversion BEFORE assignment/equation unwrapping when the opposite side is a set
+    // (fixes `|x| = 1` vs `{1}` / `{-1, 1}` AND reverse `allow_set_relation_comp` `{1}` vs `2x = 2`!)
+    if gold.is_relation() && pred.is_set_like() {
+        if let Some(s) = relation_to_set(&gold, &cfg.budget) {
+            gold = Cow::Owned(s);
+        }
+    }
+    if cfg.allow_set_relation_comp && pred.is_relation() && gold.is_set_like() {
+        if let Some(s) = relation_to_set(&pred, &cfg.budget) {
+            pred = Cow::Owned(s);
+        }
+    }
+
+    // 3. Assignment & equation chain unwrapping (asymmetric, matching grader.py, with consistency checks)
     if let (Some(g_chain), Some(p_chain)) = (
         extract_eq_chain_members(&gold),
         extract_eq_chain_members(&pred),
@@ -219,15 +283,12 @@ fn expr_eq_inner(
         }
     }
     if is_pred_assign {
-        let pred_chain_ok = if !is_gold_eq {
-            match pred.as_ref() {
-                Expr::And(items) if items.len() >= 2 => items[1..]
-                    .iter()
-                    .all(|it| equation_is_consistent(it, cfg, d, eb)),
-                _ => true,
-            }
-        } else {
-            true
+        // Validate every intermediate equality unconditionally (rejects `x = 1 = 2` vs `x = 2` AND vs `2`!)
+        let pred_chain_ok = match pred.as_ref() {
+            Expr::And(items) if items.len() >= 2 => items[1..]
+                .iter()
+                .all(|it| equation_is_consistent(it, cfg, d, eb)),
+            _ => true,
         };
         if !pred_chain_ok {
             return false;
@@ -261,7 +322,7 @@ fn expr_eq_inner(
         }
     }
 
-    // 3. Relation-to-set asymmetric conversion (`-2 <= x <= 7` vs `[-2, 7]`)
+    // Re-check relation-to-set after unwrapping `z \in [-3/2, -1] U [1, 3/2]` -> `[-3/2, -1] U [1, 3/2]`!
     if gold.is_relation() && pred.is_set_like() {
         if let Some(s) = relation_to_set(&gold, &cfg.budget) {
             gold = Cow::Owned(s);
@@ -273,9 +334,8 @@ fn expr_eq_inner(
         }
     }
 
-    let (gold, pred) = (gold.as_ref(), pred.as_ref());
-
     // 4. Reject NaN / ComplexInfinity anywhere in the rewritten AST
+    let (gold, pred) = (gold.as_ref(), pred.as_ref());
     if gold.contains_nan_or_zoo() || pred.contains_nan_or_zoo() {
         return false;
     }
@@ -295,25 +355,21 @@ fn expr_eq_inner(
         return compare_sets_and_tuples(gold, pred, cfg, d, eb);
     }
 
-    // 8. Matrices & Piecewise (simplify unsimplified matrix ops like `A^T` before dispatch)
-    if matches!(gold, Expr::Matrix { .. } | Expr::Transpose(_))
-        || matches!(pred, Expr::Matrix { .. } | Expr::Transpose(_))
-    {
-        let g_mat = if matches!(gold, Expr::Matrix { .. }) {
-            Cow::Borrowed(gold)
-        } else {
-            Cow::Owned(simplify_basic(gold.clone(), &cfg.budget))
-        };
-        let p_mat = if matches!(pred, Expr::Matrix { .. }) {
-            Cow::Borrowed(pred)
-        } else {
-            Cow::Owned(simplify_basic(pred.clone(), &cfg.budget))
-        };
-        if matches!(g_mat.as_ref(), Expr::Matrix { .. })
-            || matches!(p_mat.as_ref(), Expr::Matrix { .. })
-        {
-            return compare_matrices(g_mat.as_ref(), p_mat.as_ref(), cfg, d, eb);
+    // 8. Matrices & matrix-scalar ops (`det`, `tr`, `rank`, `A^T`, `A + A`, `2 * A`) & Piecewise
+    let mut g_owned = None;
+    let mut p_owned = None;
+    if gold.contains_matrix_op() || pred.contains_matrix_op() {
+        if gold.contains_matrix_op() && !matches!(gold, Expr::Matrix { .. }) {
+            g_owned = Some(simplify_basic(gold.clone(), &cfg.budget));
         }
+        if pred.contains_matrix_op() && !matches!(pred, Expr::Matrix { .. }) {
+            p_owned = Some(simplify_basic(pred.clone(), &cfg.budget));
+        }
+    }
+    let gold = g_owned.as_ref().unwrap_or(gold);
+    let pred = p_owned.as_ref().unwrap_or(pred);
+    if matches!(gold, Expr::Matrix { .. }) || matches!(pred, Expr::Matrix { .. }) {
+        return compare_matrices(gold, pred, cfg, d, eb);
     }
     if matches!(gold, Expr::Piecewise(_)) || matches!(pred, Expr::Piecewise(_)) {
         return compare_piecewise(gold, pred, cfg, d, eb);
@@ -338,35 +394,78 @@ fn expr_eq_inner(
     compare_numeric_or_algebraic(gold, pred, cfg, d, eb)
 }
 
-/// Check that a non-assignment constant equation is NOT a proven contradiction (`0 = 42`, `1 = 2 = 42`).
-/// When both LHS and RHS evaluate to concrete finite values (or exact rationals) and disagree, return `false`.
-/// When LHS cannot be evaluated within budget (e.g. `2013^{2014}` or `\sum_{n=1}^{2001} n^3`), do NOT
-/// falsely treat an inconclusive step as a contradiction.
+/// Check that a non-assignment equation is NOT a proven contradiction (`0 = 42`, `x - x = 1`,
+/// `1/0 = 42`, `sqrt(-1) = 2`) and NEVER fails open on budget exhaustion!
 fn equation_is_consistent(expr: &Expr, cfg: &VerifyConfig, d: usize, eb: &mut EvalBudget) -> bool {
+    if eb.steps_left == 0 || eb.is_timed_out() {
+        return false;
+    }
     match expr {
         Expr::Relation {
             op: RelOp::Eq,
             lhs,
             rhs,
         } => {
-            if !lhs.free_symbols().is_empty() || !lhs.undefined_func_names().is_empty() {
+            if !lhs.undefined_func_names().is_empty() {
                 return true;
             }
-            if expr_eq_inner(lhs, rhs, cfg, d, false, eb) {
+            let lhs_free = lhs.free_symbols();
+            if !lhs_free.is_empty() {
+                // Reject provably impossible constant-LHS symbolic contradictions like `x - x = 1`!
+                let mut e1 = HashMap::with_capacity(lhs_free.len());
+                let mut e2 = HashMap::with_capacity(lhs_free.len());
+                for (idx, v) in lhs_free.iter().enumerate() {
+                    e1.insert(v.clone(), sample_independent_real(0, idx, true));
+                    e2.insert(v.clone(), sample_independent_real(7, idx, true));
+                }
+                if let (Some(v1), Some(v2), Some(vr)) = (
+                    eval_real_budgeted(lhs, &e1, 0, cfg.budget.max_depth, eb),
+                    eval_real_budgeted(lhs, &e2, 0, cfg.budget.max_depth, eb),
+                    eval_real_const_budgeted(rhs, cfg.budget.max_depth, eb),
+                ) {
+                    // LHS evaluates to the same constant at two independent points, yet disagrees with RHS
+                    if approx_real_eq(v1, v2, 10) && !approx_real_eq(v1, vr, 8) {
+                        return false;
+                    }
+                }
                 return true;
             }
-            // Reject if both sides concretely evaluate (exact rational or finite real) and disagree!
-            if eval_exact_rational(lhs, &cfg.budget, 0).is_some()
-                && eval_exact_rational(rhs, &cfg.budget, 0).is_some()
+            let lhs_s = simplify_basic((**lhs).clone(), &cfg.budget);
+            let rhs_s = simplify_basic((**rhs).clone(), &cfg.budget);
+            if lhs_s.contains_nan_or_zoo()
+                || rhs_s.contains_nan_or_zoo()
+                || has_explicit_undefined_op(&lhs_s)
+                || has_explicit_undefined_op(&rhs_s)
             {
                 return false;
             }
-            if eval_real_const_budgeted(lhs, cfg.budget.max_depth, eb).is_some()
-                && eval_real_const_budgeted(rhs, cfg.budget.max_depth, eb).is_some()
+            if expr_eq_inner(&lhs_s, &rhs_s, cfg, d, false, eb) {
+                return true;
+            }
+            if eb.steps_left == 0 || eb.is_timed_out() {
+                return false;
+            }
+            // Reject if both sides concretely evaluate (exact rational, finite real, OR finite complex) and disagree!
+            if eval_exact_rational(&lhs_s, &cfg.budget, 0).is_some()
+                && eval_exact_rational(&rhs_s, &cfg.budget, 0).is_some()
             {
                 return false;
             }
-            // Inconclusive LHS/RHS (e.g. huge symbolic sum or >10^308 power): allow unwrapping
+            if eval_real_const_budgeted(&lhs_s, cfg.budget.max_depth, eb).is_some()
+                && eval_real_const_budgeted(&rhs_s, cfg.budget.max_depth, eb).is_some()
+            {
+                return false;
+            }
+            let empty_c = HashMap::new();
+            if eval_complex_budgeted(&lhs_s, &empty_c, 0, cfg.budget.max_depth, eb).is_some()
+                && eval_complex_budgeted(&rhs_s, &empty_c, 0, cfg.budget.max_depth, eb).is_some()
+            {
+                return false;
+            }
+            if eb.steps_left == 0 || eb.is_timed_out() {
+                return false;
+            }
+            // Inconclusive huge constant LHS/RHS (e.g. `2013^{2014}` or `\sum_{n=1}^{2001} n^3`): allow unwrapping
             true
         }
         Expr::And(items) => items.iter().all(|it| equation_is_consistent(it, cfg, d, eb)),
@@ -604,14 +703,13 @@ fn compare_indefinite_integral(
         },
     ) = (gold, pred)
     {
-        if v1 == v2 {
+        let rv1 = Expr::resolved_integral_var(v1, b1);
+        let rv2 = Expr::resolved_integral_var(v2, b2);
+        if v1 == v2 || (rv1.is_some() && rv1 == rv2) {
             return Some(expr_eq_inner(b1, b2, cfg, d, false, eb));
         }
         if !cfg.strict {
-            if let (Some(var1), Some(var2)) = (
-                Expr::resolved_integral_var(v1, b1),
-                Expr::resolved_integral_var(v2, b2),
-            ) {
+            if let (Some(var1), Some(var2)) = (rv1, rv2) {
                 let mut fresh = "__int_var".to_string();
                 let f1 = b1.free_symbols();
                 let f2 = b2.free_symbols();
@@ -687,6 +785,9 @@ fn extract_eq_chain_members(expr: &Expr) -> Option<Vec<Expr>> {
         };
         if idx == 0 {
             members.push((**lhs).clone());
+        } else if members.last() != Some(lhs.as_ref()) {
+            // Disconnected system of equations like `And(x = 1, y = 2)` is NOT an equality chain!
+            return None;
         }
         members.push((**rhs).clone());
     }
@@ -782,9 +883,13 @@ fn compare_relations(
     }
 
     // Univariate relation-to-set fallback when both sides share the exact same single variable
+    // AND identical undefined-function applications (`0 < f(x) < 1` != `0 < g(x) < 1`!).
     if matches!(gold, Expr::And(_)) || matches!(pred, Expr::And(_)) {
         let g_vars = gold.free_symbols();
-        if g_vars.len() == 1 && g_vars == pred.free_symbols() {
+        if g_vars.len() == 1
+            && g_vars == pred.free_symbols()
+            && gold.undefined_func_apps() == pred.undefined_func_apps()
+        {
             if let (Some(gs), Some(ps)) = (
                 relation_to_set(gold, &cfg.budget),
                 relation_to_set(pred, &cfg.budget),
@@ -802,6 +907,26 @@ fn compare_relations(
     else {
         return false;
     };
+
+    // Exact univariate affine / absolute-value solution-set comparison FIRST when both sides are
+    // over the same single variable and identical undefined-function applications:
+    // decisive for `x = 10^{10}` vs `x + 1 = 10^{10}` (False) AND `x > 0` vs `x / 10^{13} > 0` (True)!
+    {
+        let g_vars = gold.free_symbols();
+        if g_vars.len() == 1
+            && g_vars == pred.free_symbols()
+            && gold.undefined_func_apps() == pred.undefined_func_apps()
+            && !contains_complex_only_op(gold)
+            && !contains_complex_only_op(pred)
+        {
+            if let (Some(gs), Some(ps)) = (
+                relation_to_set(gold, &cfg.budget),
+                relation_to_set(pred, &cfg.budget),
+            ) {
+                return compare_sets_and_tuples(&gs, &ps, cfg, d, eb);
+            }
+        }
+    }
 
     // Direct match on both sides (fast path for `f(y) = y`, `F_n = \sum...`).
     // If both sides have identical LHS (`x = 10^12` vs `x = 10^12 + 1`), exact RHS equality is decisive! (P0-04)
@@ -857,12 +982,12 @@ fn compare_relations(
     }
 
     // For two equations `gl = gr` and `pl = pr`, check univariate relation_to_set equivalence
-    // ONLY when both equations reference the same variable(s) AND identical undefined function names
-    // (prevents `f(x) = 0` matching `g(x) = 0` after `unwrap_undefined_funcs`!).
+    // ONLY when both equations reference the same variable(s) AND identical undefined function applications
+    // (prevents `f(x) = 0` matching `f(-x) = 0` or `g(x) = 0`!).
     if gop == RelOp::Eq
         && pop == RelOp::Eq
         && gold.free_symbols() == pred.free_symbols()
-        && gold.undefined_func_names() == pred.undefined_func_names()
+        && gold.undefined_func_apps() == pred.undefined_func_apps()
     {
         if let (Some(gs), Some(ps)) = (
             relation_to_set(gold, &cfg.budget),
@@ -896,13 +1021,19 @@ fn sample_independent_real(sample_idx: usize, var_idx: usize, signed: bool) -> f
         ^ ((var_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
         ^ 0x243F_6A88_85A3_08D3;
     let u = splitmix64_unit(seed);
-    let mag = 0.35 + 4.15 * u; // in [0.35, 4.50), safely away from 0 and 1
+    // Span multiple magnitude scales: moderate [0.35, 4.5] AND wider [5.5, 16.0] so piecewise/abs/floor
+    // shifts like `|x+5|-5`, `max(0, x-5)`, and `floor(|x|/5)` are reliably caught without overflowing `e^{3x}`!
+    let mag = if sample_idx < 6 || sample_idx == 8 || sample_idx == 9 {
+        0.35 + 4.15 * u
+    } else {
+        5.5 + 10.5 * u
+    };
     if signed {
         let sign_seed = seed.wrapping_add(0x517C_C1B7_2722_0A95);
-        // Guarantee mix of positive and negative probes: first 6 positive, next 6 mixed/negative
-        if sample_idx < 6 {
+        // Mix of positive, negative, and mixed-sign points across both magnitude scales
+        if sample_idx < 5 {
             mag
-        } else if sample_idx < 10 {
+        } else if sample_idx < 9 {
             -mag
         } else if splitmix64_unit(sign_seed) < 0.5 {
             -mag
@@ -915,7 +1046,7 @@ fn sample_independent_real(sample_idx: usize, var_idx: usize, signed: bool) -> f
 }
 
 /// Test whether `a(x) == k * b(x)` for a constant scalar `k != 0` (and `k > 0` if `require_positive`)
-/// across independent positive and negative probe points with scale-invariant relative tolerance (P0-01, P0-02, P0-04).
+/// across independent positive and negative probe points with scale-invariant relative tolerance.
 fn are_proportional(
     a: &Expr,
     b: &Expr,
@@ -923,11 +1054,32 @@ fn are_proportional(
     cfg: &VerifyConfig,
     eb: &mut EvalBudget,
 ) -> bool {
+    // Never run real-only proportionality when either side contains complex-only ops (`x = 0` != `Re(x) = 0`!)
+    if contains_complex_only_op(a) || contains_complex_only_op(b) {
+        return false;
+    }
     let mut vars = a.free_symbols();
     vars.extend(b.free_symbols());
     let var_list: Vec<String> = vars.into_iter().collect();
 
     if var_list.is_empty() {
+        // Exact rational zero-vs-nonzero check first (`1 = 1` != `0 = 1/10^{13}`!)
+        if let (Some(ra), Some(rb)) = (
+            eval_exact_rational(a, &cfg.budget, 0),
+            eval_exact_rational(b, &cfg.budget, 0),
+        ) {
+            let zero = BigRational::from_integer(0.into());
+            let za = ra == zero;
+            let zb = rb == zero;
+            if za && zb {
+                return true;
+            }
+            if za != zb {
+                return false;
+            }
+            let k = ra / rb;
+            return !require_positive || k > zero;
+        }
         let (Some(va), Some(vb)) = (
             eval_real_const_budgeted(a, cfg.budget.max_depth, eb),
             eval_real_const_budgeted(b, cfg.budget.max_depth, eb),
@@ -1014,8 +1166,16 @@ fn compare_sets_and_tuples(
     } else {
         Expr::FiniteSet(vec![pred.clone()])
     };
-    let a_set = normalize_interval_set(&a_raw).unwrap_or(a_raw);
-    let b_set = normalize_interval_set(&b_raw).unwrap_or(b_raw);
+    let a_norm = normalize_interval_set(&a_raw, &cfg.budget).unwrap_or(a_raw);
+    let b_norm = normalize_interval_set(&b_raw, &cfg.budget).unwrap_or(b_raw);
+    let a_set = match a_norm {
+        Expr::FiniteSet(v) if v.is_empty() => Expr::EmptySet,
+        other => other,
+    };
+    let b_set = match b_norm {
+        Expr::FiniteSet(v) if v.is_empty() => Expr::EmptySet,
+        other => other,
+    };
 
     if a_set == b_set {
         return true;
@@ -1075,8 +1235,15 @@ fn compare_sets_and_tuples(
                 return true;
             }
             // Handle `AB=4, CD=5` vs `4, 5` or `a=4, -8, -10` vs `-10, -8, 4`
-            let unwrapped1: Vec<Expr> = u1.iter().map(unwrap_eq_elem).collect();
-            let unwrapped2: Vec<Expr> = u2.iter().map(unwrap_eq_elem).collect();
+            // ONLY unwrap elements whose chains are consistent (rejects `{x = 1 = 2}` vs `{2}`!)
+            let unwrapped1: Vec<Expr> = u1
+                .iter()
+                .map(|e| unwrap_eq_elem_checked(e, cfg, d, eb))
+                .collect();
+            let unwrapped2: Vec<Expr> = u2
+                .iter()
+                .map(|e| unwrap_eq_elem_checked(e, cfg, d, eb))
+                .collect();
             let both_all_assign = u1.iter().all(|e| e.is_assignment_relation())
                 && u2.iter().all(|e| e.is_assignment_relation());
             if !both_all_assign && compare_unordered_list(&unwrapped1, &unwrapped2, cfg, d, eb) {
@@ -1134,10 +1301,23 @@ fn compare_sets_and_tuples(
     }
 }
 
-fn unwrap_eq_elem(e: &Expr) -> Expr {
+fn unwrap_eq_elem_checked(
+    e: &Expr,
+    cfg: &VerifyConfig,
+    d: usize,
+    eb: &mut EvalBudget,
+) -> Expr {
     if e.is_assignment_relation() {
-        if let Some((_, rhs, _)) = relation_lhs_rhs(take_last_relation(e)) {
-            return rhs.clone();
+        let chain_ok = match e {
+            Expr::And(items) if items.len() >= 2 => items[1..]
+                .iter()
+                .all(|it| equation_is_consistent(it, cfg, d, eb)),
+            _ => true,
+        };
+        if chain_ok {
+            if let Some((_, rhs, _)) = relation_lhs_rhs(take_last_relation(e)) {
+                return rhs.clone();
+            }
         }
     }
     e.clone()
@@ -1235,6 +1415,17 @@ fn compare_numeric_or_algebraic(
             ) {
                 if float_rounded_eq(ga, pb, cfg.float_rounding) {
                     return true;
+                }
+                return false;
+            }
+            // Fall back to complex constant evaluation for `Float(1.0)` vs `i * (-i)`!
+            let empty_c = HashMap::new();
+            if let (Some(gc), Some(pc)) = (
+                eval_complex_budgeted(gold, &empty_c, 0, cfg.budget.max_depth, eb),
+                eval_complex_budgeted(pred, &empty_c, 0, cfg.budget.max_depth, eb),
+            ) {
+                if gc.im.abs() <= 1e-9 && pc.im.abs() <= 1e-9 {
+                    return float_rounded_eq(gc.re, pc.re, cfg.float_rounding);
                 }
             }
             return false;
@@ -1392,21 +1583,28 @@ fn approx_complex_eq(a: Complex64, b: Complex64, numeric_precision: usize) -> bo
     if !a.re.is_finite() || !a.im.is_finite() || !b.re.is_finite() || !b.im.is_finite() {
         return false;
     }
-    let digits = numeric_precision.clamp(6, 11) as i32;
-    let rel_tol = 10_f64.powi(-digits);
-    let diff = (a - b).norm();
-    let mag = a.norm().max(b.norm());
-    if mag == 0.0 {
+    let scale = a.re.abs().max(a.im.abs()).max(b.re.abs()).max(b.im.abs());
+    if scale == 0.0 {
         return true;
     }
-    if a.norm() == 0.0 || b.norm() == 0.0 {
-        return diff <= rel_tol;
+    // Component-scaled norm prevents `norm()` overflow (`(15+15i)*1e307` vs `-(15+15i)*1e307`!)
+    let sa = Complex64::new(a.re / scale, a.im / scale);
+    let sb = Complex64::new(b.re / scale, b.im / scale);
+    let digits = numeric_precision.clamp(6, 11) as i32;
+    let rel_tol = 10_f64.powi(-digits);
+    let diff = (sa - sb).norm();
+    let mag = sa.norm().max(sb.norm());
+    if !diff.is_finite() || !mag.is_finite() {
+        return false;
+    }
+    if sa.norm() == 0.0 || sb.norm() == 0.0 {
+        return diff * scale <= rel_tol;
     }
     diff <= rel_tol * mag
 }
 
 /// Evaluate `gold` and `pred` across algebraically independent positive & negative real samples
-/// (and complex samples if real evaluation fails everywhere), rejecting domain mismatches (P0-01, P0-02).
+/// (and complex samples if real evaluation fails everywhere), rejecting domain mismatches.
 fn probe_symbolic_equivalence(
     gold: &Expr,
     pred: &Expr,
@@ -1414,10 +1612,12 @@ fn probe_symbolic_equivalence(
     cfg: &VerifyConfig,
     eb: &mut EvalBudget,
 ) -> bool {
-    // Only force integer domain for variables that actually appear in Sum/Prod bounds (fixes P0-02: `x` vs `\sum_{i=1}^1 |x|`)!
+    // Only force integer domain for FREE variables that actually appear in Sum/Prod bounds
+    // (respecting lexical shadowing so `\sum_{x=1}^1 \sum_{k=1}^x 0` never forces outer `x` to be positive int!).
     let mut int_bound_vars = std::collections::BTreeSet::new();
-    collect_sum_prod_bound_vars(gold, &mut int_bound_vars);
-    collect_sum_prod_bound_vars(pred, &mut int_bound_vars);
+    let empty_bound = std::collections::BTreeSet::new();
+    collect_sum_prod_bound_vars(gold, &empty_bound, &mut int_bound_vars);
+    collect_sum_prod_bound_vars(pred, &empty_bound, &mut int_bound_vars);
 
     // Skip real-only probing when either side uses complex-only operations (`i`, `conj`, `Re`, `Im`, `Arg`)
     // so `\overline{\overline{x}} == x` evaluates over C instead of triggering real-domain rejection,
@@ -1483,13 +1683,26 @@ fn probe_symbolic_equivalence(
         }
         let mut env = HashMap::with_capacity(vars.len());
         for (v_idx, vname) in vars.iter().enumerate() {
+            if int_bound_vars.contains(vname) {
+                let seed = ((s_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03))
+                    ^ ((v_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                let k = (3 + (splitmix64_unit(seed) * 7.0) as usize) as f64;
+                env.insert(vname.clone(), Complex64::new(k, 0.0));
+                continue;
+            }
             let seed_re = ((s_idx as u64).wrapping_mul(0xA076_1D64_78BD_642F))
                 ^ ((v_idx as u64).wrapping_mul(0xE703_7ED1_A0B4_28DB))
                 ^ 0x1337_BEEF;
             let seed_im = seed_re.wrapping_add(0x8EBC_6AF0_9C88_C6E3);
+            let seed_sgn = seed_im.wrapping_add(0x517C_C1B7_2722_0A95);
             let re = (splitmix64_unit(seed_re) * 6.0) - 3.0;
-            let im = 0.25 + splitmix64_unit(seed_im) * 2.5;
-            let im = if s_idx % 2 == 0 { im } else { -im };
+            let im_mag = 0.25 + splitmix64_unit(seed_im) * 2.5;
+            // Independent per-(sample, var) imaginary sign (breaks `|Im(x)+Im(y)| == |Im(x)|+|Im(y)|`!)
+            let im = if splitmix64_unit(seed_sgn) < 0.5 {
+                im_mag
+            } else {
+                -im_mag
+            };
             env.insert(vname.clone(), Complex64::new(re, im));
         }
         match (
@@ -1546,8 +1759,16 @@ fn contains_complex_only_op(expr: &Expr) -> bool {
                 || contains_complex_only_op(upper)
                 || contains_complex_only_op(body)
         }
-        Expr::Derivative { body, .. } | Expr::Integral { body, .. } | Expr::Limit { body, .. } => {
-            contains_complex_only_op(body)
+        Expr::Derivative { body, .. } => contains_complex_only_op(body),
+        Expr::Integral {
+            lower, upper, body, ..
+        } => {
+            lower.as_deref().is_some_and(contains_complex_only_op)
+                || upper.as_deref().is_some_and(contains_complex_only_op)
+                || contains_complex_only_op(body)
+        }
+        Expr::Limit { point, body, .. } => {
+            contains_complex_only_op(point) || contains_complex_only_op(body)
         }
         _ => false,
     }
@@ -1678,35 +1899,81 @@ fn contains_calculus(expr: &Expr) -> bool {
     }
 }
 
-fn collect_sum_prod_bound_vars(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
+fn collect_sum_prod_bound_vars(
+    expr: &Expr,
+    bound: &std::collections::BTreeSet<String>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
     match expr {
         Expr::Sum {
-            lower, upper, body, ..
+            var,
+            lower,
+            upper,
+            body,
         }
         | Expr::Prod {
-            lower, upper, body, ..
+            var,
+            lower,
+            upper,
+            body,
         } => {
-            out.extend(lower.free_symbols());
-            out.extend(upper.free_symbols());
-            collect_sum_prod_bound_vars(body, out);
+            for s in lower.free_symbols() {
+                if !bound.contains(&s) {
+                    out.insert(s);
+                }
+            }
+            for s in upper.free_symbols() {
+                if !bound.contains(&s) {
+                    out.insert(s);
+                }
+            }
+            let mut inner = bound.clone();
+            inner.insert(var.clone());
+            collect_sum_prod_bound_vars(body, &inner, out);
         }
-        Expr::Neg(a) | Expr::Percent(a) => collect_sum_prod_bound_vars(a, out),
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+        } => {
+            if let Some(l) = lower {
+                collect_sum_prod_bound_vars(l, bound, out);
+            }
+            if let Some(u) = upper {
+                collect_sum_prod_bound_vars(u, bound, out);
+            }
+            let mut inner = bound.clone();
+            if let Some(v) = Expr::resolved_integral_var(var, body) {
+                inner.insert(v);
+            }
+            collect_sum_prod_bound_vars(body, &inner, out);
+        }
+        Expr::Limit {
+            var, point, body, ..
+        } => {
+            collect_sum_prod_bound_vars(point, bound, out);
+            let mut inner = bound.clone();
+            inner.insert(var.clone());
+            collect_sum_prod_bound_vars(body, &inner, out);
+        }
+        Expr::Neg(a) | Expr::Percent(a) => collect_sum_prod_bound_vars(a, bound, out),
         Expr::Add(v) | Expr::Mul(v) | Expr::Tuple(v) | Expr::FiniteSet(v) | Expr::And(v) => {
             for x in v {
-                collect_sum_prod_bound_vars(x, out);
+                collect_sum_prod_bound_vars(x, bound, out);
             }
         }
         Expr::Div(a, b) | Expr::Pow(a, b) => {
-            collect_sum_prod_bound_vars(a, out);
-            collect_sum_prod_bound_vars(b, out);
+            collect_sum_prod_bound_vars(a, bound, out);
+            collect_sum_prod_bound_vars(b, bound, out);
         }
         Expr::Relation { lhs, rhs, .. } => {
-            collect_sum_prod_bound_vars(lhs, out);
-            collect_sum_prod_bound_vars(rhs, out);
+            collect_sum_prod_bound_vars(lhs, bound, out);
+            collect_sum_prod_bound_vars(rhs, bound, out);
         }
         Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
             for a in args {
-                collect_sum_prod_bound_vars(a, out);
+                collect_sum_prod_bound_vars(a, bound, out);
             }
         }
         _ => {}

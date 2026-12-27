@@ -277,14 +277,18 @@ impl Expr {
         }
     }
 
-    /// True if the expression consists purely of symbols, undefined function calls,
-    /// tuple/set of symbols, ratios/abs of symbols (mirrors `is_expr_of_only_symbols` in latex2sympy2_extended).
+    /// True if the expression consists purely of assignable variable symbols or undefined function calls.
+    /// Excludes mathematical constants (`e`, `i`, `pi`) so `e = 5` or `i = 5` cannot unwrap to `5`!
     pub fn is_only_symbols(&self) -> bool {
         match self {
             Expr::Symbol(_) => true,
-            Expr::Const(MathConst::E) | Expr::Const(MathConst::I) => true,
-            Expr::UndefinedFunc { args, .. } => args.iter().all(|a| a.is_only_symbols() || matches!(a, Expr::Int(_))),
-            Expr::Func { kind: FuncKind::Abs, args } => args.iter().all(|a| a.is_only_symbols()),
+            Expr::UndefinedFunc { args, .. } => {
+                args.iter().all(|a| a.is_only_symbols() || matches!(a, Expr::Int(_)))
+            }
+            Expr::Func {
+                kind: FuncKind::Abs,
+                args,
+            } => args.iter().all(|a| a.is_only_symbols()),
             Expr::Mul(args) => args.iter().all(|a| a.is_only_symbols()),
             Expr::Div(a, b) => a.is_only_symbols() && b.is_only_symbols(),
             Expr::Tuple(args) | Expr::FiniteSet(args) => {
@@ -302,10 +306,66 @@ impl Expr {
                 ..
             } => lhs.is_only_symbols(),
             Expr::And(items) if !items.is_empty() => {
-                items
-                    .iter()
-                    .all(|e| matches!(e, Expr::Relation { op: RelOp::Eq, .. }))
-                    && matches!(&items[0], Expr::Relation { lhs, .. } if lhs.is_only_symbols())
+                // Must be a genuine chained equality (`lhs_0 = mid_1 = ... = rhs_k`),
+                // NOT a system of independent equations like `x = 1 and y = 2`!
+                let first_ok = matches!(
+                    &items[0],
+                    Expr::Relation { op: RelOp::Eq, lhs, .. } if lhs.is_only_symbols()
+                );
+                if !first_ok {
+                    return false;
+                }
+                for w in items.windows(2) {
+                    match (&w[0], &w[1]) {
+                        (
+                            Expr::Relation {
+                                op: RelOp::Eq,
+                                rhs: r0,
+                                ..
+                            },
+                            Expr::Relation {
+                                op: RelOp::Eq,
+                                lhs: l1,
+                                ..
+                            },
+                        ) if r0 == l1 => {}
+                        _ => return false,
+                    }
+                }
+                matches!(items.last(), Some(Expr::Relation { op: RelOp::Eq, .. }))
+            }
+            _ => false,
+        }
+    }
+
+    /// True if this expression evaluates to a matrix (even if unevaluated like `A^17` or `A^T`).
+    pub fn is_matrix_valued(&self) -> bool {
+        match self {
+            Expr::Matrix { .. } | Expr::Transpose(_) => true,
+            Expr::Neg(a) => a.is_matrix_valued(),
+            Expr::Pow(a, _) => a.is_matrix_valued(),
+            Expr::Add(v) | Expr::Mul(v) => v.iter().any(|x| x.is_matrix_valued()),
+            _ => false,
+        }
+    }
+
+    /// True if this expression contains any matrix or matrix-valued/matrix-scalar op (`det`, `tr`, `rank`, `^T`).
+    pub fn contains_matrix_op(&self) -> bool {
+        match self {
+            Expr::Matrix { .. } | Expr::Transpose(_) => true,
+            Expr::Func {
+                kind: FuncKind::Det | FuncKind::Trace | FuncKind::Rank,
+                ..
+            } => true,
+            Expr::Neg(a) | Expr::Percent(a) => a.contains_matrix_op(),
+            Expr::Add(v) | Expr::Mul(v) | Expr::Tuple(v) | Expr::FiniteSet(v) | Expr::And(v) => {
+                v.iter().any(|x| x.contains_matrix_op())
+            }
+            Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) => {
+                a.contains_matrix_op() || b.contains_matrix_op()
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                args.iter().any(|x| x.contains_matrix_op())
             }
             _ => false,
         }
@@ -489,6 +549,8 @@ impl Expr {
         let d = depth + 1;
         match self {
             Expr::Const(MathConst::Infinity | MathConst::NegInfinity) => true,
+            // Limits may evaluate to +/-infinity (`0 * lim_{t->oo} t` must not silently fold to `0`!)
+            Expr::Limit { .. } => true,
             Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => a.contains_infinity_depth(d),
             Expr::Add(v)
             | Expr::Mul(v)
@@ -502,6 +564,23 @@ impl Expr {
             }
             Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
                 args.iter().any(|x| x.contains_infinity_depth(d))
+            }
+            Expr::Sum {
+                lower, upper, body, ..
+            }
+            | Expr::Prod {
+                lower, upper, body, ..
+            } => {
+                lower.contains_infinity_depth(d)
+                    || upper.contains_infinity_depth(d)
+                    || body.contains_infinity_depth(d)
+            }
+            Expr::Integral {
+                lower, upper, body, ..
+            } => {
+                lower.as_deref().is_some_and(|e| e.contains_infinity_depth(d))
+                    || upper.as_deref().is_some_and(|e| e.contains_infinity_depth(d))
+                    || body.contains_infinity_depth(d)
             }
             Expr::Matrix { data, .. } => data.iter().any(|x| x.contains_infinity_depth(d)),
             _ => false,
@@ -526,26 +605,40 @@ impl Expr {
         }
     }
 
-    /// Collect names of all `UndefinedFunc` calls appearing in this expression.
-    pub fn undefined_func_names(&self) -> BTreeSet<String> {
+    /// Collect canonical representations of all `UndefinedFunc` applications (including arguments)
+    /// across EVERY AST variant so `f(x)` != `f(-x)` and `f(x)` != `g(x)`.
+    pub fn undefined_func_apps(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        self.collect_undef_funcs(&mut out, 0);
+        self.collect_undef_funcs(&mut out, true, 0);
         out
     }
 
-    fn collect_undef_funcs(&self, out: &mut BTreeSet<String>, depth: usize) {
+    /// Collect names of all `UndefinedFunc` calls appearing in this expression (complete traversal).
+    pub fn undefined_func_names(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_undef_funcs(&mut out, false, 0);
+        out
+    }
+
+    fn collect_undef_funcs(&self, out: &mut BTreeSet<String>, full_app: bool, depth: usize) {
         if depth > 128 {
             return;
         }
         let d = depth + 1;
         match self {
             Expr::UndefinedFunc { name, args } => {
-                out.insert(name.clone());
+                if full_app {
+                    out.insert(self.to_string());
+                } else {
+                    out.insert(name.clone());
+                }
                 for a in args {
-                    a.collect_undef_funcs(out, d);
+                    a.collect_undef_funcs(out, full_app, d);
                 }
             }
-            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => a.collect_undef_funcs(out, d),
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => {
+                a.collect_undef_funcs(out, full_app, d)
+            }
             Expr::Add(v)
             | Expr::Mul(v)
             | Expr::Tuple(v)
@@ -554,20 +647,63 @@ impl Expr {
             | Expr::Intersection(v)
             | Expr::And(v) => {
                 for x in v {
-                    x.collect_undef_funcs(out, d);
+                    x.collect_undef_funcs(out, full_app, d);
                 }
             }
             Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) | Expr::SetDiff(a, b) => {
-                a.collect_undef_funcs(out, d);
-                b.collect_undef_funcs(out, d);
+                a.collect_undef_funcs(out, full_app, d);
+                b.collect_undef_funcs(out, full_app, d);
             }
             Expr::Relation { lhs, rhs, .. } => {
-                lhs.collect_undef_funcs(out, d);
-                rhs.collect_undef_funcs(out, d);
+                lhs.collect_undef_funcs(out, full_app, d);
+                rhs.collect_undef_funcs(out, full_app, d);
+            }
+            Expr::Interval { start, end, .. } => {
+                start.collect_undef_funcs(out, full_app, d);
+                end.collect_undef_funcs(out, full_app, d);
+            }
+            Expr::Matrix { data, .. } => {
+                for x in data {
+                    x.collect_undef_funcs(out, full_app, d);
+                }
+            }
+            Expr::Piecewise(branches) => {
+                for (v, c) in branches {
+                    v.collect_undef_funcs(out, full_app, d);
+                    if let Some(cond) = c {
+                        cond.collect_undef_funcs(out, full_app, d);
+                    }
+                }
+            }
+            Expr::Sum {
+                lower, upper, body, ..
+            }
+            | Expr::Prod {
+                lower, upper, body, ..
+            } => {
+                lower.collect_undef_funcs(out, full_app, d);
+                upper.collect_undef_funcs(out, full_app, d);
+                body.collect_undef_funcs(out, full_app, d);
+            }
+            Expr::Integral {
+                lower, upper, body, ..
+            } => {
+                if let Some(l) = lower {
+                    l.collect_undef_funcs(out, full_app, d);
+                }
+                if let Some(u) = upper {
+                    u.collect_undef_funcs(out, full_app, d);
+                }
+                body.collect_undef_funcs(out, full_app, d);
+            }
+            Expr::Derivative { body, .. } => body.collect_undef_funcs(out, full_app, d),
+            Expr::Limit { point, body, .. } => {
+                point.collect_undef_funcs(out, full_app, d);
+                body.collect_undef_funcs(out, full_app, d);
             }
             Expr::Func { args, .. } => {
                 for a in args {
-                    a.collect_undef_funcs(out, d);
+                    a.collect_undef_funcs(out, full_app, d);
                 }
             }
             _ => {}
@@ -813,12 +949,12 @@ impl Expr {
         }
     }
 
-    /// True if the expression contains discontinuous step functions (`floor`, `ceil`, `sign`)
-    /// whose argument actually depends on `var`.
+    /// True if the expression contains discontinuous step functions (`floor`, `ceil`, `sign`, `mod`)
+    /// whose argument actually depends on `var` (including inside sum/prod/integral bounds and limit points!).
     pub fn contains_discontinuous_step_of(&self, var: &str) -> bool {
         match self {
             Expr::Func {
-                kind: FuncKind::Floor | FuncKind::Ceil | FuncKind::Sign,
+                kind: FuncKind::Floor | FuncKind::Ceil | FuncKind::Sign | FuncKind::Mod,
                 args,
             } => args.iter().any(|a| a.free_symbols().contains(var)),
             Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => {
@@ -835,18 +971,46 @@ impl Expr {
             Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
                 args.iter().any(|x| x.contains_discontinuous_step_of(var))
             }
-            Expr::Derivative { body, .. } | Expr::Integral { body, .. } => {
-                body.contains_discontinuous_step_of(var)
+            Expr::Derivative { body, .. } => body.contains_discontinuous_step_of(var),
+            Expr::Integral {
+                var: bv,
+                lower,
+                upper,
+                body,
+            } => {
+                lower
+                    .as_deref()
+                    .is_some_and(|e| e.contains_discontinuous_step_of(var))
+                    || upper
+                        .as_deref()
+                        .is_some_and(|e| e.contains_discontinuous_step_of(var))
+                    || (bv.as_deref() != Some(var) && body.contains_discontinuous_step_of(var))
             }
             Expr::Sum {
-                var: bv, body, ..
+                var: bv,
+                lower,
+                upper,
+                body,
             }
             | Expr::Prod {
-                var: bv, body, ..
+                var: bv,
+                lower,
+                upper,
+                body,
+            } => {
+                lower.contains_discontinuous_step_of(var)
+                    || upper.contains_discontinuous_step_of(var)
+                    || (bv != var && body.contains_discontinuous_step_of(var))
             }
-            | Expr::Limit {
-                var: bv, body, ..
-            } => bv != var && body.contains_discontinuous_step_of(var),
+            Expr::Limit {
+                var: bv,
+                point,
+                body,
+                ..
+            } => {
+                point.contains_discontinuous_step_of(var)
+                    || (bv != var && body.contains_discontinuous_step_of(var))
+            }
             _ => false,
         }
     }
@@ -953,11 +1117,22 @@ impl Expr {
                 if let Some(u) = upper {
                     u.collect_free_symbols(out, bound);
                 }
-                let mut inner = bound.clone();
-                if let Some(v) = Expr::resolved_integral_var(var, body) {
-                    inner.insert(v);
+                // Single-pass bottom-up resolution (O(n), never O(2^n) on nested implicit integrals!)
+                let mut body_free = BTreeSet::new();
+                body.collect_free_symbols(&mut body_free, bound);
+                let resolved = if let Some(v) = var {
+                    Some(v.clone())
+                } else if body_free.contains("x") {
+                    Some("x".to_string())
+                } else if body_free.len() == 1 {
+                    body_free.iter().next().cloned()
+                } else {
+                    None
+                };
+                if let Some(v) = resolved {
+                    body_free.remove(&v);
                 }
-                body.collect_free_symbols(out, &inner);
+                out.extend(body_free);
             }
             Expr::Derivative { var, body, .. } => {
                 body.collect_free_symbols(out, bound);
@@ -1087,9 +1262,21 @@ impl Expr {
                 let (new_var, inner) = match Expr::resolved_integral_var(var, body) {
                     Some(v) => {
                         let (nv, m) = capture_avoiding_binder(&v, map, body);
-                        (if var.is_some() { Some(nv) } else { Some(nv) }, m)
+                        (Some(nv), m)
                     }
-                    None => (None, map.clone()),
+                    None => {
+                        // Ambiguous implicit integral (e.g. `I(a+b)`): materialize an unused fresh binder
+                        // if renaming would introduce `"x"`, preventing silent variable capture!
+                        if map.values().any(|v| v == "x") {
+                            let mut fresh = "__implicit_int_var".to_string();
+                            while map.values().any(|v| v == &fresh) {
+                                fresh.push('_');
+                            }
+                            (Some(fresh), map.clone())
+                        } else {
+                            (None, map.clone())
+                        }
+                    }
                 };
                 Expr::Integral {
                     var: new_var,
@@ -1133,7 +1320,9 @@ impl Expr {
         }
     }
 
-    /// Unwrap undefined function calls like `f(x)` into `Symbol("f_x")`, matching `grader.py::unwrap_fcs`.
+    /// Unwrap undefined function calls like `f(x)` into an internal collision-free synthetic symbol
+    /// (`\0uf:f(x)`) that preserves full argument structure (`f(x)` != `f(-x)`) and cannot collide
+    /// with ordinary user symbols like `f_x`!
     pub fn unwrap_undefined_funcs(&self) -> Expr {
         match self {
             Expr::UndefinedFunc { name, args } => {
@@ -1141,7 +1330,7 @@ impl Expr {
                     .iter()
                     .map(|a| a.unwrap_undefined_funcs().to_string())
                     .collect();
-                Expr::Symbol(format!("{}_{}", name, parts.join("_")))
+                Expr::Symbol(format!("\x00uf:{}({})", name, parts.join(",")))
             }
             Expr::Neg(a) => Expr::Neg(Box::new(a.unwrap_undefined_funcs())),
             Expr::Percent(a) => Expr::Percent(Box::new(a.unwrap_undefined_funcs())),

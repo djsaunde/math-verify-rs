@@ -133,9 +133,10 @@ def test_percent_notation(gold, pred, expected):
         (r"$x \geq 5$", r"The solution is $x \leq 5$", 0),
         (r"$x \leq 5$", r"$5 \geq x$", 1),
         (r"$x \geq 5$", r"$5 \leq x$", 1),
-        ("$x = 11$", "$x = 5+5+1 = 7 =11$", 1),
+        # Soundness improvement over upstream: reject contradictory intermediate equalities (5+5+1 = 7 = 11)
+        ("$x = 11$", "$x = 5+5+1 = 7 =11$", 0),
         ("$7 = 11a+c$", "$11a+c$", 0),
-        ("$x = 1/3$", r"$x = 5+5+1 = 1/3 \approx 11$", 1),
+        ("$x = 1/3$", r"$x = 5+5+1 = 1/3 \approx 11$", 0),
         ("$11$", "$x=11$", 1),
         ("$11$", r"$x\approx11$", 1),
         ("$1/3$", r"$x=1/3\approx1.3$", 1),
