@@ -219,6 +219,12 @@ def test_complex_expressions(gold, pred, expected, precision):
         (r"$12:00$", r"$12:00$", 1),
         (r"So the answer is: \[ \boxed{32349} \]", r"is $\boxed{32,\! 349}$", 1),
         (r"So the answer is: \[ \boxed{32349} \]", r"is $\boxed{32, 349}$", 0),
+        # Omni-MATH case-insensitive \text{ OR } / \text{ AND } and undefined-func constant equations
+        (r"$0.09 \text{ OR } \frac{9}{100}$", r"$0.09$", 1),
+        (r"$\sqrt{\frac{1209}{7}} \text{ OR } \frac{\sqrt{8463}}{7}$", r"$\frac{\sqrt{8463}}{7}$", 1),
+        (r"$1 \text{ AND } 2$", r"$2, 1$", 1),
+        (r"$246$", r"$f(1) + f(2) = 246$", 1),
+        (r"$246$", r"$0 = 246$", 0),
     ],
 )
 def test_matrices_sets_numina_openthoughts(gold, pred, expected):

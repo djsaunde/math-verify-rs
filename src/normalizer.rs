@@ -32,7 +32,7 @@ static TO_REMOVE_RE: Lazy<Regex> = Lazy::new(|| {
 
 static COMMAND_REPLACE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?P<math>\\math(?:rm|it|bf))|(?P<text>\\text(?:normal|bf|it|rm)|\\mbox)|(?P<frac>\\(?:d|t|c)frac)|(?P<decimal_space>\s\.)|(?P<decimal_brace>\{\.)|(?P<approx>~=)|(?P<comma>\s*\{\s*,\s*\})|(?P<and_or_text>,?\s*\\text\{\s*(?:and|or)\s*\})|(?P<dot>,?\\ldots)|(?P<pct_text>\\text\{\s*(?:percentage|percent|pct)\s*\})|(?P<pct_word>\s*\b(?:percentage|percent|pct)\b)|(?P<infinity>\binfinity\b)|(?P<sqrt> sqrt)",
+        r"(?P<math>\\math(?:rm|it|bf))|(?P<text>\\text(?:normal|bf|it|rm)|\\mbox)|(?P<frac>\\(?:d|t|c)frac)|(?P<decimal_space>\s\.)|(?P<decimal_brace>\{\.)|(?P<approx>~=)|(?P<comma>\s*\{\s*,\s*\})|(?P<and_or_text>,?\s*\\text\{\s*(?i:and|or)\s*\})|(?P<dot>,?\\ldots)|(?P<pct_text>\\text\{\s*(?:percentage|percent|pct)\s*\})|(?P<pct_word>\s*\b(?:percentage|percent|pct)\b)|(?P<infinity>\binfinity\b)|(?P<sqrt> sqrt)",
     )
     .unwrap()
 });

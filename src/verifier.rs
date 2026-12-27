@@ -324,7 +324,7 @@ fn equation_is_consistent(expr: &Expr, cfg: &VerifyConfig, d: usize, eb: &mut Ev
             lhs,
             rhs,
         } => {
-            if !lhs.free_symbols().is_empty() {
+            if !lhs.free_symbols().is_empty() || !lhs.undefined_func_names().is_empty() {
                 return true;
             }
             if expr_eq_inner(lhs, rhs, cfg, d, false, eb) {

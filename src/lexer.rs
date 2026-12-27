@@ -274,7 +274,11 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                             "Im" => push_tok!(Token::Cmd("Im".into())),
                                             "rank" => push_tok!(Token::Cmd("rank".into())),
                                             "tr" => push_tok!(Token::Cmd("tr".into())),
-                                            "and" | "or" => push_tok!(Token::Comma),
+                                            s if s.eq_ignore_ascii_case("and")
+                                                || s.eq_ignore_ascii_case("or") =>
+                                            {
+                                                push_tok!(Token::Comma)
+                                            }
                                             "e" => push_tok!(Token::Text("e".into())),
                                             "i" => push_tok!(Token::Cmd("i".into())),
                                             _ => {
