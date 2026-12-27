@@ -225,7 +225,7 @@ fn scan_latex_atoms(pred: &str, include_plain_frac: bool) -> Vec<RawLatexAtom> {
             let mut j = content_start;
             let mut found = None;
             while j < n {
-                if bytes[j] == b'\n' {
+                if bytes[j] == b'\n' && !pred[content_start..j].contains("\\begin{") {
                     break;
                 }
                 if bytes[j] == b'\\' && j + 1 < n && bytes[j + 1] == b'$' {
