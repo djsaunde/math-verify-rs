@@ -367,9 +367,13 @@ fn py_single_to_parsed_item(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> Py
 }
 
 fn timeout_to_deadline(timeout: Option<i64>) -> PyResult<Result<Option<Instant>, ()>> {
+    const MAX_TIMEOUT_SECS: i64 = 3_153_600_000; // 100 years — consistent across Linux/macOS/Windows
     match timeout {
         None => Ok(Ok(None)),
         Some(secs) if secs <= 0 => Ok(Err(())),
+        Some(secs) if secs > MAX_TIMEOUT_SECS => Err(PyValueError::new_err(
+            "timeout value exceeds maximum supported duration",
+        )),
         Some(secs) => match Instant::now().checked_add(Duration::from_secs(secs as u64)) {
             Some(dl) => Ok(Ok(Some(dl))),
             None => Err(PyValueError::new_err(
