@@ -757,7 +757,11 @@ fn evaluate_candidate(
                     norm_cfg.boxed = BoxedMode::Last;
                 }
                 let normalized = normalize_latex(&atom.content, &norm_cfg);
-                strs.push(normalized.clone());
+                if atom.is_percent && !normalized.ends_with('%') {
+                    strs.push(format!("{}%", normalized));
+                } else {
+                    strs.push(normalized.clone());
+                }
 
                 if normalized.is_empty() {
                     exprs.push(None);

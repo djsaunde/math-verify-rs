@@ -79,8 +79,8 @@ def test_native_rust_linear_algebra(gold: str, pred: str, expected: bool):
             True,
         ),
         (
-            r"$\begin{cases} 1 & \text{if } x > 0 \\ 0 & \text{otherwise} \end{cases}$",
-            r"$\begin{cases} 0 & \text{otherwise} \\ 1 & \text{if } x > 0 \end{cases}$",
+            r"$\begin{cases} 1 & \text{if } x > 0 \\ -1 & \text{if } x < 0 \\ 0 & \text{otherwise} \end{cases}$",
+            r"$\begin{cases} -1 & \text{if } x < 0 \\ 1 & \text{if } x > 0 \\ 0 & \text{otherwise} \end{cases}$",
             True,
         ),
         (

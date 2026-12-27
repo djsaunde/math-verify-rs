@@ -468,6 +468,103 @@ impl Expr {
         }
     }
 
+    /// True if the expression or any subexpression contains `Infinity` or `NegInfinity` (P0-09).
+    pub fn contains_infinity(&self) -> bool {
+        self.contains_infinity_depth(0)
+    }
+
+    fn contains_infinity_depth(&self, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        let d = depth + 1;
+        match self {
+            Expr::Const(MathConst::Infinity | MathConst::NegInfinity) => true,
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => a.contains_infinity_depth(d),
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::Union(v)
+            | Expr::Intersection(v)
+            | Expr::And(v) => v.iter().any(|x| x.contains_infinity_depth(d)),
+            Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) | Expr::SetDiff(a, b) => {
+                a.contains_infinity_depth(d) || b.contains_infinity_depth(d)
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                args.iter().any(|x| x.contains_infinity_depth(d))
+            }
+            Expr::Matrix { data, .. } => data.iter().any(|x| x.contains_infinity_depth(d)),
+            _ => false,
+        }
+    }
+
+    /// True if the expression contains any `Expr::Float` literal anywhere in its tree.
+    pub fn contains_float(&self) -> bool {
+        match self {
+            Expr::Float(_, _) => true,
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => a.contains_float(),
+            Expr::Add(v) | Expr::Mul(v) | Expr::Tuple(v) | Expr::FiniteSet(v) | Expr::And(v) => {
+                v.iter().any(|x| x.contains_float())
+            }
+            Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) => {
+                a.contains_float() || b.contains_float()
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                args.iter().any(|x| x.contains_float())
+            }
+            _ => false,
+        }
+    }
+
+    /// Collect names of all `UndefinedFunc` calls appearing in this expression.
+    pub fn undefined_func_names(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_undef_funcs(&mut out, 0);
+        out
+    }
+
+    fn collect_undef_funcs(&self, out: &mut BTreeSet<String>, depth: usize) {
+        if depth > 128 {
+            return;
+        }
+        let d = depth + 1;
+        match self {
+            Expr::UndefinedFunc { name, args } => {
+                out.insert(name.clone());
+                for a in args {
+                    a.collect_undef_funcs(out, d);
+                }
+            }
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => a.collect_undef_funcs(out, d),
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::Union(v)
+            | Expr::Intersection(v)
+            | Expr::And(v) => {
+                for x in v {
+                    x.collect_undef_funcs(out, d);
+                }
+            }
+            Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) | Expr::SetDiff(a, b) => {
+                a.collect_undef_funcs(out, d);
+                b.collect_undef_funcs(out, d);
+            }
+            Expr::Relation { lhs, rhs, .. } => {
+                lhs.collect_undef_funcs(out, d);
+                rhs.collect_undef_funcs(out, d);
+            }
+            Expr::Func { args, .. } => {
+                for a in args {
+                    a.collect_undef_funcs(out, d);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// True if the expression contains discontinuous step functions (`floor`, `ceil`, `sign`).
     pub fn contains_discontinuous_step(&self) -> bool {
         match self {

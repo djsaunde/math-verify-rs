@@ -151,14 +151,7 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
 
             // Propagate NaN / Infinity / ComplexInfinity before applying zero-annihilation! (P0-09)
             let has_nan = flat.iter().any(|e| e.contains_nan_or_zoo());
-            let has_inf = flat.iter().any(|e| {
-                matches!(
-                    e,
-                    Expr::Const(
-                        MathConst::Infinity | MathConst::NegInfinity | MathConst::ComplexInfinity
-                    )
-                )
-            });
+            let has_inf = flat.iter().any(|e| e.contains_infinity());
             let has_zero = flat.iter().any(|e| e.is_zero());
             if flat.iter().any(|e| matches!(e, Expr::Const(MathConst::NaN))) {
                 return Expr::Const(MathConst::NaN);
@@ -631,16 +624,35 @@ fn mul_with_matrices(
                     return None;
                 }
                 let s_nodes = scalar.node_count_capped(max_mat_nodes);
-                if s_nodes.saturating_mul(data.len()) > max_mat_nodes {
+                let existing_nodes: usize = data
+                    .iter()
+                    .map(|e| e.node_count_capped(max_mat_nodes))
+                    .sum();
+                if s_nodes
+                    .saturating_mul(data.len())
+                    .saturating_add(existing_nodes)
+                    > max_mat_nodes
+                {
                     return None;
+                }
+                let mut total_out_nodes = 0usize;
+                let mut out_data = Vec::with_capacity(data.len());
+                for x in data {
+                    if *steps >= budget.max_rewrite_steps {
+                        return None;
+                    }
+                    let cell = simplify_inner(Expr::Mul(vec![scalar.clone(), x]), budget, d, steps);
+                    total_out_nodes = total_out_nodes
+                        .saturating_add(cell.node_count_capped(max_mat_nodes));
+                    if total_out_nodes > max_mat_nodes {
+                        return None;
+                    }
+                    out_data.push(cell);
                 }
                 Expr::Matrix {
                     rows,
                     cols,
-                    data: data
-                        .into_iter()
-                        .map(|x| simplify_inner(Expr::Mul(vec![scalar.clone(), x]), budget, d, steps))
-                        .collect(),
+                    data: out_data,
                 }
             }
             (a, b) => Expr::Mul(vec![a, b]),
@@ -1009,20 +1021,14 @@ pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
     }
 }
 
-/// Prove whether a list of piecewise branch conditions (with at most one `None` fallback)
+/// Prove whether a list of piecewise branch conditions (with at most one terminal `None` fallback)
 /// are pairwise disjoint on the real line (fixes P1-16 while preserving valid disjoint reordering!).
 pub fn conditions_pairwise_disjoint(conds: &[Option<&Expr>], budget: &BudgetConfig) -> bool {
-    let mut none_count = 0usize;
-    let mut explicit = Vec::new();
-    for c in conds {
-        match c {
-            None => none_count += 1,
-            Some(e) => explicit.push(*e),
-        }
-    }
-    if none_count > 1 {
+    // An `otherwise` (None) branch MUST remain terminal so it cannot shadow earlier branches!
+    if conds.len() >= 2 && conds[..conds.len() - 1].iter().any(|c| c.is_none()) {
         return false;
     }
+    let explicit: Vec<&Expr> = conds.iter().filter_map(|c| *c).collect();
     if explicit.len() <= 1 {
         return true;
     }
@@ -1346,8 +1352,9 @@ fn extract_affine(expr: &Expr, var: &str, depth: usize, max_depth: usize) -> Opt
         }
         Expr::Pow(base, exp) => {
             if !exp.free_symbols().contains(var) {
-                if let Some(ev) = eval_real_const(exp) {
-                    if (ev - 1.0).abs() < 1e-12 {
+                // Only treat as linear when exponent is EXACTLY 1 (never `1 + 1e-13`)!
+                if let Some(r) = eval_exact_rational(exp, &BudgetConfig::default(), 0) {
+                    if r.is_one() {
                         return extract_affine(base, var, d, max_depth);
                     }
                 }

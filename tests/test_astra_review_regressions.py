@@ -240,3 +240,30 @@ def test_p3_01_linear_unmatched_delimiters():
     t0 = time.perf_counter()
     _ = parse(r"\[" * 5000)
     assert (time.perf_counter() - t0) < 0.2
+
+
+def test_astra_round2_edge_cases():
+    # P0-02: sum/prod only forces integer domain on bound variables, not body variables
+    assert V("x", r"\sum_{i=1}^{1}|x|") is False
+    # P0-03: contradictory intermediate step in assignment chain vs scalar
+    assert V("42", "x=0=42") is False
+    # P0-04: large-offset equations
+    assert V("x=1000000000000", "x=1000000000001") is False
+    assert V("x=1000000000000", "x=1000000000000") is True
+    # P0-09: nested infinity * 0 and fallback override on 1/0
+    assert V("0", r"0*(\infty+1)") is False
+    assert verify(parse(r"$\frac{1}{0}$"), parse(r"$\frac{1}{0}$")) is False
+    # P1: undefined-function equations preserve function identity
+    assert V("f(x)=0", "g(x)=0") is False
+    assert V("f(x)=0", "f(x)=0") is True
+    # P1: compound decimal exact rounding at 1e12
+    assert V("1000000000000.0+1", "1000000000000") is False
+    # P1: piecewise `otherwise` must stay terminal
+    a = r"\begin{cases}1&x>0\\2&\text{otherwise}\end{cases}"
+    b = r"\begin{cases}2&\text{otherwise}\\1&x>0\end{cases}"
+    assert V(a, b) is False
+    # P1: whole-line divergent symmetric integral rejected
+    assert V(r"\int_{-\infty}^{\infty}\frac{x}{1+x^2}\,dx", "0") is False
+    # P1: finite plateau limit not misclassified as infinity
+    assert V(r"\lim_{x\to 0}\frac{1}{x^2+10^{-20}}", r"\infty") is False
+

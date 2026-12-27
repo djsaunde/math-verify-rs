@@ -27,12 +27,30 @@ pub fn verify_items_checked(
     if eb.is_timed_out() {
         return Err(());
     }
+    let has_invalid_expr_without_colon = |items: &[ParsedItem]| -> bool {
+        let has_zoo = items
+            .iter()
+            .any(|it| matches!(it, ParsedItem::Expr(e) if e.contains_nan_or_zoo()));
+        let has_colon_str = items
+            .iter()
+            .any(|it| matches!(it, ParsedItem::Str(s) if s.contains(':')));
+        has_zoo && !has_colon_str
+    };
+    let reject_str_fallback =
+        has_invalid_expr_without_colon(gold) || has_invalid_expr_without_colon(target);
+
     for g in gold {
         for t in target {
             if eb.is_timed_out() {
                 return Err(());
             }
+            if reject_str_fallback && matches!((g, t), (ParsedItem::Str(_), ParsedItem::Str(_))) {
+                continue;
+            }
             if compare_single_item_budgeted(g, t, cfg, &mut eb) {
+                if eb.is_timed_out() {
+                    return Err(());
+                }
                 return Ok(true);
             }
             if eb.timed_out {
@@ -194,6 +212,21 @@ fn expr_eq_inner(
         }
     }
     if is_pred_assign {
+        // When gold is a scalar (not an equation), reject assignment chains containing proven
+        // contradictory intermediate steps like `x = 0 = 42` vs `42`! (P0-03)
+        let pred_chain_ok = if !is_gold_eq {
+            match &pred {
+                Expr::And(items) if items.len() >= 2 => items[1..]
+                    .iter()
+                    .all(|it| equation_is_consistent(it, cfg, d, eb)),
+                _ => true,
+            }
+        } else {
+            true
+        };
+        if !pred_chain_ok {
+            return false;
+        }
         if let (Some((flhs, _, _)), Some((_, lrhs, _))) = (
             relation_lhs_rhs(take_first_relation(&pred)),
             relation_lhs_rhs(take_last_relation(&pred)),
@@ -734,12 +767,20 @@ fn compare_relations(
         return false;
     };
 
-    // Direct match on both sides (fast path for `f(y) = y`, `F_n = \sum...`)
-    if gop == pop
-        && expr_eq_inner(gl, pl, cfg, d, false, eb)
-        && expr_eq_inner(gr, pr, cfg, d, false, eb)
-    {
-        return true;
+    // Direct match on both sides (fast path for `f(y) = y`, `F_n = \sum...`).
+    // If both sides have identical LHS (`x = 10^12` vs `x = 10^12 + 1`), exact RHS equality is decisive! (P0-04)
+    if gop == pop {
+        let lhs_same = expr_eq_inner(gl, pl, cfg, d, false, eb);
+        let rhs_same = expr_eq_inner(gr, pr, cfg, d, false, eb);
+        if lhs_same && rhs_same {
+            return true;
+        }
+        if lhs_same && !rhs_same && gl == pl && gr.free_symbols().is_empty() && pr.free_symbols().is_empty() {
+            return false;
+        }
+        if rhs_same && !lhs_same && gr == pr && gl.free_symbols().is_empty() && pl.free_symbols().is_empty() {
+            return false;
+        }
     }
     if gop.flip() == pop
         && expr_eq_inner(gl, pr, cfg, d, false, eb)
@@ -780,8 +821,13 @@ fn compare_relations(
     }
 
     // For two equations `gl = gr` and `pl = pr`, check univariate relation_to_set equivalence
-    // ONLY when both equations reference the same variable(s).
-    if gop == RelOp::Eq && pop == RelOp::Eq && gold.free_symbols() == pred.free_symbols() {
+    // ONLY when both equations reference the same variable(s) AND identical undefined function names
+    // (prevents `f(x) = 0` matching `g(x) = 0` after `unwrap_undefined_funcs`!).
+    if gop == RelOp::Eq
+        && pop == RelOp::Eq
+        && gold.free_symbols() == pred.free_symbols()
+        && gold.undefined_func_names() == pred.undefined_func_names()
+    {
         if let (Some(gs), Some(ps)) = (
             relation_to_set(gold, &cfg.budget),
             relation_to_set(pred, &cfg.budget),
@@ -1174,11 +1220,23 @@ fn compare_numeric_or_algebraic(
         }
     }
 
-    // 2. Exact arbitrary-precision rational check (handles 1/2^99 != 1/2^98 and exact fractions!)
-    let g_rat = eval_exact_rational(gold, &cfg.budget, 0);
-    let p_rat = eval_exact_rational(pred, &cfg.budget, 0);
-    if let (Some(ra), Some(rb)) = (g_rat, p_rat) {
-        return ra == rb;
+    // 2. Exact arbitrary-precision rational check (handles 1/2^99 != 1/2^98 AND compound decimals like `10^12 + 1 != 10^12`!)
+    if let (Some(ra), Some(rb)) = (
+        expr_to_exact_or_decimal_rational(gold, cfg),
+        expr_to_exact_or_decimal_rational(pred, cfg),
+    ) {
+        if ra == rb {
+            return true;
+        }
+        if gold.contains_float() || pred.contains_float() {
+            if let (Some(qa), Some(qb)) = (
+                round_rational_to_places(&ra, cfg.float_rounding),
+                round_rational_to_places(&rb, cfg.float_rounding),
+            ) {
+                return qa == qb;
+            }
+        }
+        return false;
     }
 
     // 3. Constant numeric evaluation (real & complex)
@@ -1317,12 +1375,15 @@ fn probe_symbolic_equivalence(
     cfg: &VerifyConfig,
     eb: &mut EvalBudget,
 ) -> bool {
-    let has_sum_or_prod = contains_sum_or_prod(gold) || contains_sum_or_prod(pred);
+    // Only force integer domain for variables that actually appear in Sum/Prod bounds (fixes P0-02: `x` vs `\sum_{i=1}^1 |x|`)!
+    let mut int_bound_vars = std::collections::BTreeSet::new();
+    collect_sum_prod_bound_vars(gold, &mut int_bound_vars);
+    collect_sum_prod_bound_vars(pred, &mut int_bound_vars);
 
     // Phase A: 12 independent real probes (6 positive + 6 negative/mixed) without early acceptance!
     let mut valid_real = 0usize;
     let mut domain_mismatch = 0usize;
-    let num_real_samples = if has_sum_or_prod { 8 } else { 12 };
+    let num_real_samples = if !int_bound_vars.is_empty() { 8 } else { 12 };
 
     for s_idx in 0..num_real_samples {
         if !eb.tick() {
@@ -1330,7 +1391,7 @@ fn probe_symbolic_equivalence(
         }
         let mut env = HashMap::with_capacity(vars.len());
         for (v_idx, vname) in vars.iter().enumerate() {
-            let val = if has_sum_or_prod {
+            let val = if int_bound_vars.contains(vname) {
                 let seed = ((s_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03))
                     ^ ((v_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
                 (3 + (splitmix64_unit(seed) * 7.0) as usize) as f64
@@ -1429,18 +1490,37 @@ fn contains_calculus(expr: &Expr) -> bool {
     }
 }
 
-fn contains_sum_or_prod(expr: &Expr) -> bool {
+fn collect_sum_prod_bound_vars(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
     match expr {
-        Expr::Sum { .. } | Expr::Prod { .. } => true,
-        Expr::Neg(a) | Expr::Percent(a) => contains_sum_or_prod(a),
+        Expr::Sum {
+            lower, upper, body, ..
+        }
+        | Expr::Prod {
+            lower, upper, body, ..
+        } => {
+            out.extend(lower.free_symbols());
+            out.extend(upper.free_symbols());
+            collect_sum_prod_bound_vars(body, out);
+        }
+        Expr::Neg(a) | Expr::Percent(a) => collect_sum_prod_bound_vars(a, out),
         Expr::Add(v) | Expr::Mul(v) | Expr::Tuple(v) | Expr::FiniteSet(v) | Expr::And(v) => {
-            v.iter().any(contains_sum_or_prod)
+            for x in v {
+                collect_sum_prod_bound_vars(x, out);
+            }
         }
-        Expr::Div(a, b) | Expr::Pow(a, b) => contains_sum_or_prod(a) || contains_sum_or_prod(b),
-        Expr::Relation { lhs, rhs, .. } => contains_sum_or_prod(lhs) || contains_sum_or_prod(rhs),
+        Expr::Div(a, b) | Expr::Pow(a, b) => {
+            collect_sum_prod_bound_vars(a, out);
+            collect_sum_prod_bound_vars(b, out);
+        }
+        Expr::Relation { lhs, rhs, .. } => {
+            collect_sum_prod_bound_vars(lhs, out);
+            collect_sum_prod_bound_vars(rhs, out);
+        }
         Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
-            args.iter().any(contains_sum_or_prod)
+            for a in args {
+                collect_sum_prod_bound_vars(a, out);
+            }
         }
-        _ => false,
+        _ => {}
     }
 }

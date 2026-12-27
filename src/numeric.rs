@@ -1128,13 +1128,14 @@ fn eval_dual_budgeted(
                     }
                 }
                 FuncKind::Cbrt => {
-                    if u.v == 0.0 && u.d != 0.0 {
+                    // At u.v == 0 (e.g. `cbrt(x^3)` at x=0), derivative via chain rule is 0/0 indeterminate!
+                    if u.v == 0.0 {
                         return DualEval::NonDiff;
                     }
                     let cv = u.v.cbrt();
                     Dual {
                         v: cv,
-                        d: if u.d == 0.0 { 0.0 } else { u.d / (3.0 * cv * cv) },
+                        d: u.d / (3.0 * cv * cv),
                     }
                 }
                 FuncKind::Abs => {
@@ -1424,20 +1425,36 @@ pub fn eval_definite_integral_real_budgeted(
         }
         i_fine
     } else if a == f64::NEG_INFINITY && b == f64::INFINITY {
-        let mut eval_inf = |t: f64| -> Option<f64> {
-            let t2 = t * t;
-            let denom = 1.0 - t2;
-            let x = t / denom;
-            local.insert(var.to_string(), x);
-            let y = eval_real_budgeted(body, &local, depth + 1, max_depth, budget)?;
-            Some(y * (1.0 + t2) / (denom * denom))
+        // By definition, `\int_{-oo}^{oo} f(x) dx` converges iff BOTH `\int_{-oo}^0` and `\int_0^{oo}` converge separately!
+        let eval_pos_half = |panels: usize, local: &mut HashMap<String, f64>, budget: &mut EvalBudget| -> Option<f64> {
+            composite_gl16(0.0, 1.0, panels, |t| {
+                let omt = 1.0 - t;
+                let x = t / omt;
+                local.insert(var.to_string(), x);
+                let y = eval_real_budgeted(body, local, depth + 1, max_depth, budget)?;
+                Some(y / (omt * omt))
+            })
         };
-        let i_coarse = composite_gl16(-1.0, 1.0, 7, &mut eval_inf)?;
-        let i_fine = composite_gl16(-1.0, 1.0, 11, &mut eval_inf)?;
-        if (i_fine - i_coarse).abs() > 1e-5 * i_fine.abs().max(1.0) {
+        let eval_neg_half = |panels: usize, local: &mut HashMap<String, f64>, budget: &mut EvalBudget| -> Option<f64> {
+            composite_gl16(0.0, 1.0, panels, |t| {
+                let omt = 1.0 - t;
+                let x = -t / omt;
+                local.insert(var.to_string(), x);
+                let y = eval_real_budgeted(body, local, depth + 1, max_depth, budget)?;
+                Some(y / (omt * omt))
+            })
+        };
+        let pos_c = eval_pos_half(5, &mut local, budget)?;
+        let pos_f = eval_pos_half(8, &mut local, budget)?;
+        if (pos_f - pos_c).abs() > 1e-5 * pos_f.abs().max(1.0) {
             return None;
         }
-        i_fine
+        let neg_c = eval_neg_half(5, &mut local, budget)?;
+        let neg_f = eval_neg_half(8, &mut local, budget)?;
+        if (neg_f - neg_c).abs() > 1e-5 * neg_f.abs().max(1.0) {
+            return None;
+        }
+        pos_f + neg_f
     } else {
         return None;
     };
@@ -1503,9 +1520,9 @@ pub fn eval_limit_real_budgeted(
 
     let one_sided = |local: &mut HashMap<String, f64>, side: f64, budget: &mut EvalBudget| -> Option<f64> {
         let run_seq = |start: f64, ratio: f64, local: &mut HashMap<String, f64>, budget: &mut EvalBudget| -> Option<f64> {
-            let mut vals = Vec::with_capacity(8);
+            let mut vals = Vec::with_capacity(12);
             let mut h = start;
-            for _ in 0..8 {
+            for _ in 0..12 {
                 if let Some(v) = eval_at(local, pt + side * h, budget) {
                     if v.is_finite() {
                         vals.push(v);
@@ -1516,9 +1533,18 @@ pub fn eval_limit_real_budgeted(
             extrapolate_sequence(&vals)
         };
         // Two incommensurate irrational-like ratios prevent aliasing oscillatory limits like `cos(2*pi/x)`!
-        let a = run_seq(0.1371, 0.1937, local, budget)?;
-        let b = run_seq(0.0913, 0.2319, local, budget)?;
-        agree_limits(a, b)
+        let a = run_seq(0.1371, 0.1337, local, budget)?;
+        let b = run_seq(0.0913, 0.1519, local, budget)?;
+        let agreed = agree_limits(a, b)?;
+        // Never classify a function with a finite value at `pt` (e.g. `1/(x^2 + 10^{-20})` at `x=0`) as +/-infinity!
+        if agreed.is_infinite() {
+            if let Some(at_pt) = eval_at(local, pt, budget) {
+                if at_pt.is_finite() {
+                    return None;
+                }
+            }
+        }
+        Some(agreed)
     };
 
     match dir {
