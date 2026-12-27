@@ -10,6 +10,7 @@ use crate::numeric::{
 use crate::simplify::{conditions_pairwise_disjoint, relation_to_set, simplify_basic};
 use num_complex::Complex64;
 use num_rational::BigRational;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Verify whether any `(g, t)` pair in `gold x target` matches under `cfg`.
@@ -155,8 +156,8 @@ fn expr_eq_inner(
     }
 
     let d = depth + 1;
-    let mut gold = gold_in.clone();
-    let mut pred = pred_in.clone();
+    let mut gold: Cow<'_, Expr> = Cow::Borrowed(gold_in);
+    let mut pred: Cow<'_, Expr> = Cow::Borrowed(pred_in);
 
     // 1. Non-strict variable renaming (`f(x) == f(y)` when `strict=False`).
     // Performed ONCE at top-level so `<x, x>` vs `<a, b>` cannot invent inconsistent per-element renamings (P1-05).
@@ -166,14 +167,11 @@ fn expr_eq_inner(
         if !g_vars.is_empty() && g_vars.len() == p_vars.len() && g_vars != p_vars {
             let map: HashMap<String, String> =
                 p_vars.into_iter().zip(g_vars.into_iter()).collect();
-            pred = pred.substitute_symbols(&map);
+            pred = Cow::Owned(pred.substitute_symbols(&map));
         }
     }
 
     // 2. Assignment & equation chain unwrapping (asymmetric, matching grader.py)
-    // First, if BOTH sides are multi-step equation chains (`x = y = 1` vs `y = x = 1`),
-    // handle multi-variable chains without losing intermediate variables, while still allowing
-    // single-variable calculation chains (`z = 1 + 1 = 2` vs `z = 3 + 3 = 2`) to collapse to `z = 2`.
     if let (Some(g_chain), Some(p_chain)) = (
         extract_eq_chain_members(&gold),
         extract_eq_chain_members(&pred),
@@ -204,18 +202,16 @@ fn expr_eq_inner(
             relation_lhs_rhs(take_first_relation(&gold)),
             relation_lhs_rhs(take_last_relation(&gold)),
         ) {
-            gold = Expr::Relation {
+            gold = Cow::Owned(Expr::Relation {
                 op: RelOp::Eq,
                 lhs: Box::new(flhs.clone()),
                 rhs: Box::new(lrhs.clone()),
-            };
+            });
         }
     }
     if is_pred_assign {
-        // When gold is a scalar (not an equation), reject assignment chains containing proven
-        // contradictory intermediate steps like `x = 0 = 42` vs `42`! (P0-03)
         let pred_chain_ok = if !is_gold_eq {
-            match &pred {
+            match pred.as_ref() {
                 Expr::And(items) if items.len() >= 2 => items[1..]
                     .iter()
                     .all(|it| equation_is_consistent(it, cfg, d, eb)),
@@ -231,16 +227,14 @@ fn expr_eq_inner(
             relation_lhs_rhs(take_first_relation(&pred)),
             relation_lhs_rhs(take_last_relation(&pred)),
         ) {
-            pred = Expr::Relation {
+            pred = Cow::Owned(Expr::Relation {
                 op: RelOp::Eq,
                 lhs: Box::new(flhs.clone()),
                 rhs: Box::new(lrhs.clone()),
-            };
+            });
         }
     }
 
-    // Unwrap predicted equation to its RHS when gold is not an equation,
-    // EXCEPT reject contradictory pure-constant equations like `0 = 42` or `1 = 2 = 42`! (P0-03)
     if is_pred_eq && !is_gold_eq {
         let can_unwrap = if is_pred_assign {
             true
@@ -249,26 +243,28 @@ fn expr_eq_inner(
         };
         if can_unwrap {
             if let Some((_, rhs, _)) = relation_lhs_rhs(take_last_relation(&pred)) {
-                pred = rhs.clone();
+                pred = Cow::Owned(rhs.clone());
             }
         }
     } else if is_gold_assign && !is_pred_eq {
         if let Some((_, rhs, _)) = relation_lhs_rhs(take_last_relation(&gold)) {
-            gold = rhs.clone();
+            gold = Cow::Owned(rhs.clone());
         }
     }
 
     // 3. Relation-to-set asymmetric conversion (`-2 <= x <= 7` vs `[-2, 7]`)
     if gold.is_relation() && pred.is_set_like() {
         if let Some(s) = relation_to_set(&gold, &cfg.budget) {
-            gold = s;
+            gold = Cow::Owned(s);
         }
     }
     if cfg.allow_set_relation_comp && pred.is_relation() && gold.is_set_like() {
         if let Some(s) = relation_to_set(&pred, &cfg.budget) {
-            pred = s;
+            pred = Cow::Owned(s);
         }
     }
+
+    let (gold, pred) = (gold.as_ref(), pred.as_ref());
 
     // 4. Reject NaN / ComplexInfinity anywhere in the rewritten AST
     if gold.contains_nan_or_zoo() || pred.contains_nan_or_zoo() {
@@ -282,33 +278,30 @@ fn expr_eq_inner(
 
     // 6. Relations
     if gold.is_relation() && pred.is_relation() {
-        return compare_relations(&gold, &pred, cfg, d, eb);
+        return compare_relations(gold, pred, cfg, d, eb);
     }
 
     // 7. Sets, Intervals, Tuples
     if gold.is_set_or_tuple() || pred.is_set_or_tuple() {
-        return compare_sets_and_tuples(&gold, &pred, cfg, d, eb);
+        return compare_sets_and_tuples(gold, pred, cfg, d, eb);
     }
 
     // 8. Matrices & Piecewise
     if matches!(gold, Expr::Matrix { .. }) || matches!(pred, Expr::Matrix { .. }) {
-        return compare_matrices(&gold, &pred, cfg, d, eb);
+        return compare_matrices(gold, pred, cfg, d, eb);
     }
     if matches!(gold, Expr::Piecewise(_)) || matches!(pred, Expr::Piecewise(_)) {
-        return compare_piecewise(&gold, &pred, cfg, d, eb);
+        return compare_piecewise(gold, pred, cfg, d, eb);
     }
 
-    // 9. Indefinite integral equivalence (`\int f(x) dx == F(x) (+ C)` iff `d/dx F(x) == f(x)`).
-    // Must run BEFORE symbol matching so `\int x dx == x^2/2` and `\int 1 dx == x` work! (P1-07)
-    if let Some(ok) = compare_indefinite_integral(&gold, &pred, cfg, d, eb) {
+    // 9. Indefinite integral equivalence
+    if let Some(ok) = compare_indefinite_integral(gold, pred, cfg, d, eb) {
         return ok;
     }
 
-    // 10. Symbols (`\text{odd}` vs `o*d*d`, `e` vs `E`, `Even` vs `even`).
-    // If one side is a compound expression (`x` vs `x+x-x` or `d/dx(x^2/2)`), fall through
-    // to algebraic/numeric comparison instead of returning false early! (P1-07)
+    // 10. Symbols
     if matches!(gold, Expr::Symbol(_)) || matches!(pred, Expr::Symbol(_)) {
-        if compare_symbols(&gold, &pred) {
+        if compare_symbols(gold, pred) {
             return true;
         }
         if matches!(gold, Expr::Symbol(_)) && matches!(pred, Expr::Symbol(_)) {
@@ -317,7 +310,7 @@ fn expr_eq_inner(
     }
 
     // 11. Percentage / numeric / exact / multi-point probing equivalence
-    compare_numeric_or_algebraic(&gold, &pred, cfg, d, eb)
+    compare_numeric_or_algebraic(gold, pred, cfg, d, eb)
 }
 
 /// Check that a non-assignment constant equation is NOT a proven contradiction (`0 = 42`, `1 = 2 = 42`).

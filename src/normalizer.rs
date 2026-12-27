@@ -4,6 +4,7 @@
 use crate::config::{BoxedMode, NormalizationConfig};
 use once_cell::sync::Lazy;
 use regex::{Captures, Regex};
+use std::borrow::Cow;
 
 static VALID_SEPARATOR_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b(?:and|or)\b|,|;").unwrap());
@@ -531,133 +532,216 @@ pub fn get_last_eq(latex: &str) -> &str {
     }
 }
 
+/// Fast check: returns true only if some `\frac` in `s` is NOT immediately followed by `{...}{`.
+fn has_malformed_frac(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut pos = 0;
+    while let Some(rel) = s[pos..].find("\\frac") {
+        let after = pos + rel + 5;
+        if after >= n || bytes[after] != b'{' {
+            return true;
+        }
+        let Some(close1) = find_matching_brace(bytes, after, n) else {
+            return true;
+        };
+        let next = close1 + 1;
+        if next >= n || bytes[next] != b'{' {
+            return true;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// Fast check: returns true only if some `\sqrt` in `s` is NOT followed by `{` or `[`.
+fn has_malformed_sqrt(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut pos = 0;
+    while let Some(rel) = s[pos..].find("\\sqrt") {
+        let after = pos + rel + 5;
+        if after >= n || !matches!(bytes[after], b'{' | b'[') {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
 /// Full linear-time port of `latex2sympy2_extended::math_normalization::normalize_latex`.
 pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
-    let mut text = if config.boxed != BoxedMode::None
-        && (input.contains("\\boxed") || input.contains("\\fbox"))
+    let trimmed_in = input.trim();
+    if trimmed_in.is_empty() {
+        return String::new();
+    }
+
+    // Ultra-fast path for plain numbers / signed decimals (e.g. `42`, `-3.14`, `1,234`):
+    // skips all ~20 regex passes in ~5 ns!
+    if trimmed_in
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b','))
     {
-        extract_boxed_content(input, config.boxed)
+        if config.nits {
+            if trimmed_in.starts_with('.') {
+                return format!("0{}", trimmed_in);
+            }
+            if trimmed_in == "0.5" {
+                return "\\frac{1}{2}".to_string();
+            }
+        }
+        return trimmed_in.to_string();
+    }
+
+    let mut text: Cow<'_, str> = if config.boxed != BoxedMode::None
+        && (trimmed_in.contains("\\boxed") || trimmed_in.contains("\\fbox"))
+    {
+        Cow::Owned(extract_boxed_content(trimmed_in, config.boxed))
     } else {
-        input.to_string()
+        Cow::Borrowed(trimmed_in)
     };
 
     if config.basic_latex {
-        // Guard replacements with cheap substring checks to avoid unnecessary allocations
         if text.contains('\\') {
             if text.contains("\\mathrm{") {
-                text = text
+                let s = text
                     .replace("\\mathrm{T}", "T")
                     .replace("\\mathrm{d}", "d")
                     .replace("\\mathrm{e}", "e");
+                text = Cow::Owned(s);
             }
             if text.contains("{\\rm d}") {
-                text = text.replace("{\\rm d}", "d");
+                text = Cow::Owned(text.replace("{\\rm d}", "d"));
             }
             if text.contains("\\begin{matrix}") {
-                text = text
+                let s = text
                     .replace("\\left[\\begin{matrix}", "\\begin{bmatrix}")
                     .replace("\\end{matrix}\\right]", "\\end{bmatrix}");
+                text = Cow::Owned(s);
             }
             if text.contains("\\q") {
-                text = text.replace("\\qquad", " ").replace("\\quad", " ");
+                let s = text.replace("\\qquad", " ").replace("\\quad", " ");
+                text = Cow::Owned(s);
             }
             if text.contains("\\,") || text.contains("\\;") || text.contains("\\:") {
-                text = text
+                let s = text
                     .replace("\\,", " ")
                     .replace("\\;", " ")
                     .replace("\\:", " ");
+                text = Cow::Owned(s);
             }
             if text.contains("left") {
-                text = LEFT_DELIM_RE.replace_all(&text, "$1").into_owned();
+                if let Cow::Owned(s) = LEFT_DELIM_RE.replace_all(&text, "$1") {
+                    text = Cow::Owned(s);
+                }
             }
             if text.contains("right") {
-                text = RIGHT_DELIM_RE.replace_all(&text, "$1").into_owned();
+                if let Cow::Owned(s) = RIGHT_DELIM_RE.replace_all(&text, "$1") {
+                    text = Cow::Owned(s);
+                }
             }
         }
         if text.contains(")_{") {
-            text = PERMUTATION_RE
-                .replace_all(&text, "\\frac{($1)!}{(($1)-($2))!}")
-                .into_owned();
+            if let Cow::Owned(s) =
+                PERMUTATION_RE.replace_all(&text, "\\frac{($1)!}{(($1)-($2))!}")
+            {
+                text = Cow::Owned(s);
+            }
         }
-        if text.contains('\\') || text.contains('$') {
-            text = TO_REMOVE_RE.replace_all(&text, "").into_owned();
+        // Targeted guard for TO_REMOVE_RE (`\mathrm{th}`, `\!`, `\text{}`, `\$`, `$`, `\displaystyle`)
+        if text.contains('$')
+            || text.contains("\\!")
+            || text.contains("\\displaystyle")
+            || text.contains("\\mathrm{th}")
+            || text.contains("\\text")
+        {
+            if let Cow::Owned(s) = TO_REMOVE_RE.replace_all(&text, "") {
+                text = Cow::Owned(s);
+            }
         }
         if text.contains('"') || text.contains('\'') {
-            text = strip_unescaped_quotes(&text);
+            text = Cow::Owned(strip_unescaped_quotes(&text));
         }
 
-        // Single-pass command/token replacements (only when triggers exist)
-        if text.contains('\\')
+        // Targeted guard for COMMAND_REPLACE_RE (skips valid `\frac{1}{2}`, `\sqrt{3}`, etc.!)
+        let needs_cmd_replace = text.contains("\\math")
+            || text.contains("\\text")
+            || text.contains("\\mbox")
+            || text.contains("\\dfrac")
+            || text.contains("\\tfrac")
+            || text.contains("\\cfrac")
+            || text.contains("\\ldots")
             || text.contains(" .")
             || text.contains("{.")
             || text.contains("~=")
-            || text.contains('{')
+            || text.contains(',') && text.contains('{')
             || text.contains("percent")
             || text.contains("pct")
             || text.contains("infinity")
-            || text.contains(" sqrt")
-        {
-            text = COMMAND_REPLACE_RE
-                .replace_all(&text, |caps: &Captures| {
-                    if caps.name("math").is_some() {
-                        "\\text"
-                    } else if caps.name("text").is_some() {
-                        "\\text"
-                    } else if caps.name("frac").is_some() {
-                        "\\frac"
-                    } else if caps.name("decimal_space").is_some() {
-                        " 0."
-                    } else if caps.name("decimal_brace").is_some() {
-                        "{0."
-                    } else if caps.name("approx").is_some() {
-                        "\\approx"
-                    } else if caps.name("comma").is_some() {
-                        ","
-                    } else if caps.name("and_or_text").is_some() {
-                        ","
-                    } else if caps.name("dot").is_some() {
-                        " "
-                    } else if caps.name("pct_text").is_some() {
-                        "%"
-                    } else if caps.name("pct_word").is_some() {
-                        "\\%"
-                    } else if caps.name("infinity").is_some() {
-                        "\\infty"
-                    } else if caps.name("sqrt").is_some() {
-                        "\\sqrt"
-                    } else {
-                        ""
-                    }
-                })
-                .into_owned();
+            || text.contains(" sqrt");
+        if needs_cmd_replace {
+            if let Cow::Owned(s) = COMMAND_REPLACE_RE.replace_all(&text, |caps: &Captures| {
+                if caps.name("math").is_some() {
+                    "\\text"
+                } else if caps.name("text").is_some() {
+                    "\\text"
+                } else if caps.name("frac").is_some() {
+                    "\\frac"
+                } else if caps.name("decimal_space").is_some() {
+                    " 0."
+                } else if caps.name("decimal_brace").is_some() {
+                    "{0."
+                } else if caps.name("approx").is_some() {
+                    "\\approx"
+                } else if caps.name("comma").is_some() {
+                    ","
+                } else if caps.name("and_or_text").is_some() {
+                    ","
+                } else if caps.name("dot").is_some() {
+                    " "
+                } else if caps.name("pct_text").is_some() {
+                    "%"
+                } else if caps.name("pct_word").is_some() {
+                    "\\%"
+                } else if caps.name("infinity").is_some() {
+                    "\\infty"
+                } else if caps.name("sqrt").is_some() {
+                    "\\sqrt"
+                } else {
+                    ""
+                }
+            }) {
+                text = Cow::Owned(s);
+            }
         }
 
         // Replace standalone `and`/`or` (outside alphabetic words) with `,`
         if text.contains("and") || text.contains("or") {
             for _ in 0..2 {
-                let next = AND_OR_WORD_RE.replace_all(&text, "$1,$3").into_owned();
-                if next == text {
-                    break;
+                match AND_OR_WORD_RE.replace_all(&text, "$1,$3") {
+                    Cow::Owned(next) if next != text => text = Cow::Owned(next),
+                    _ => break,
                 }
-                text = next;
             }
         }
 
         if text.contains("\\ ") {
-            text = replace_backslash_space(&text);
+            text = Cow::Owned(replace_backslash_space(&text));
         }
         if text.contains("inf") {
-            text = INF_WORD_RE.replace_all(&text, "$1\\infty$2").into_owned();
+            if let Cow::Owned(s) = INF_WORD_RE.replace_all(&text, "$1\\infty$2") {
+                text = Cow::Owned(s);
+            }
         }
         if text.contains('\n') || text.contains('\t') {
-            text = text.replace(['\n', '\t'], " ");
+            text = Cow::Owned(text.replace(['\n', '\t'], " "));
         }
 
         if text.contains("\\\\") {
             if !text.contains("matrix") && !text.contains("array") && !text.contains("cases") {
-                text = fix_doubled_command_slashes(&text);
+                text = Cow::Owned(fix_doubled_command_slashes(&text));
             } else {
-                text = fix_matrix_triple_slashes(&text);
+                text = Cow::Owned(fix_matrix_triple_slashes(&text));
             }
         }
     }
@@ -665,7 +749,7 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
     if config.equations && text.contains('=') {
         let shortened = get_last_eq(&text);
         if shortened.len() != text.len() {
-            text = shortened.to_string();
+            text = Cow::Owned(shortened.to_string());
         }
     }
 
@@ -678,7 +762,7 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
                 if !prefix.is_empty() {
                     let last_ch = prefix.chars().last().unwrap_or(' ');
                     if !matches!(last_ch, '{' | '(' | '[' | '+' | '-' | '*' | '/' | '=' | ',') {
-                        text = prefix.to_string();
+                        text = Cow::Owned(prefix.to_string());
                     }
                 }
             }
@@ -692,12 +776,16 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'.')
         {
             for _ in 0..2 {
-                let next = UNITS_RE.replace(&text, "$prefix").into_owned();
-                let next_trimmed = next.trim();
-                if !next_trimmed.is_empty() && next_trimmed != text.trim() {
-                    text = next_trimmed.to_string();
-                } else {
-                    break;
+                match UNITS_RE.replace(&text, "$prefix") {
+                    Cow::Owned(next) => {
+                        let next_trimmed = next.trim();
+                        if !next_trimmed.is_empty() && next_trimmed != text.trim() {
+                            text = Cow::Owned(next_trimmed.to_string());
+                        } else {
+                            break;
+                        }
+                    }
+                    Cow::Borrowed(_) => break,
                 }
             }
         }
@@ -706,53 +794,53 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
     if config.nits {
         let trimmed = text.trim();
         if trimmed.starts_with('.') {
-            text = format!("0{}", trimmed);
+            text = Cow::Owned(format!("0{}", trimmed));
         } else if trimmed == "0.5" {
-            text = "\\frac{1}{2}".to_string();
+            text = Cow::Borrowed("\\frac{1}{2}");
         }
     }
 
     if config.malformed_operators {
-        if text.contains('^') && text.contains('(') {
-            text = MALFORMED_POW_PAREN_RE
-                .replace_all(&text, "^{$1}")
-                .into_owned();
+        if text.contains("^(") || text.contains("^ (") {
+            if let Cow::Owned(s) = MALFORMED_POW_PAREN_RE.replace_all(&text, "^{$1}") {
+                text = Cow::Owned(s);
+            }
         }
         if text.contains("sqrt") {
-            if text.contains('(') {
-                text = MALFORMED_SQRT_PAREN_RE
-                    .replace_all(&text, "$1\\sqrt{$2}")
-                    .into_owned();
-            }
-            if text.contains("\\sqrt") {
-                text = MALFORMED_SQRT_D_RE
-                    .replace_all(&text, "\\sqrt{$1}")
-                    .into_owned();
+            if text.contains("sqrt(") || text.contains("sqrt (") {
+                if let Cow::Owned(s) = MALFORMED_SQRT_PAREN_RE.replace_all(&text, "$1\\sqrt{$2}") {
+                    text = Cow::Owned(s);
+                }
             }
             if text.contains(" sqrt") {
-                text = text.replace(" sqrt", "\\sqrt");
+                text = Cow::Owned(text.replace(" sqrt", "\\sqrt"));
             }
-            text = fix_sqrt(&text);
+            if has_malformed_sqrt(&text) {
+                if let Cow::Owned(s) = MALFORMED_SQRT_D_RE.replace_all(&text, "\\sqrt{$1}") {
+                    text = Cow::Owned(s);
+                }
+                text = Cow::Owned(fix_sqrt(&text));
+            }
         }
-        if text.contains("\\frac") {
-            text = MALFORMED_FRAC_DD_RE
-                .replace_all(&text, "\\frac{$1}{$2}")
-                .into_owned();
-            text = MALFORMED_FRAC_BD_RE
-                .replace_all(&text, "\\frac{$1}{$2}")
-                .into_owned();
-            text = MALFORMED_FRAC_DB_RE
-                .replace_all(&text, "\\frac{$1}{$2}")
-                .into_owned();
-            text = fix_fracs(&text);
+        if text.contains("\\frac") && has_malformed_frac(&text) {
+            if let Cow::Owned(s) = MALFORMED_FRAC_DD_RE.replace_all(&text, "\\frac{$1}{$2}") {
+                text = Cow::Owned(s);
+            }
+            if let Cow::Owned(s) = MALFORMED_FRAC_BD_RE.replace_all(&text, "\\frac{$1}{$2}") {
+                text = Cow::Owned(s);
+            }
+            if let Cow::Owned(s) = MALFORMED_FRAC_DB_RE.replace_all(&text, "\\frac{$1}{$2}") {
+                text = Cow::Owned(s);
+            }
+            text = Cow::Owned(fix_fracs(&text));
         }
         if text.contains("\\log_") {
-            text = MALFORMED_LOG_DD_RE
-                .replace_all(&text, "\\log_{$1}{$2}")
-                .into_owned();
+            if let Cow::Owned(s) = MALFORMED_LOG_DD_RE.replace_all(&text, "\\log_{$1}{$2}") {
+                text = Cow::Owned(s);
+            }
         }
-        if text.contains('/') {
-            text = fix_a_slash_b(&text);
+        if text.contains('/') && !text.contains('\\') && !text.contains(' ') {
+            text = Cow::Owned(fix_a_slash_b(&text));
         }
     }
 

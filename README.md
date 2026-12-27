@@ -45,9 +45,9 @@ Evaluated against `huggingface/Math-Verify 0.9.0` on 5,698 real pairs (positive 
 | `KbsdJames/Omni-MATH` (1k) | 2,000 | 97.25% (1,945 / 2,000) |
 | **Total** | **5,698** | **98.95% (5,638 / 5,698)** |
 
-* **Speed on the 5,698 pairs:** 22.71s upstream vs. **0.22s** single-threaded (~104x) and **0.07s** Rayon batch (~317x, ~80k–100k pairs/s).
-* **Uncached CoT microbenchmark** (`benches/bench_vs_upstream.py`): 40.5 pairs/s upstream vs. ~47k pairs/s single-threaded and ~200k pairs/s batched.
-* **50k fuzz run** (`benches/fuzz_50k.py`): 0 panics, 0 hangs, 0.23 ms p99, 7.7 ms worst-case across deep nesting, large exponents, nested sums, and symbolic matrix chains.
+* **Speed on the 5,698 pairs:** 22.71s upstream vs. **0.087s** single-threaded (~261x, 65k pairs/s) and **0.019s** Rayon batch (~1,212x, ~304k pairs/s).
+* **Uncached CoT microbenchmark** (`benches/bench_vs_upstream.py`): 40.5 pairs/s upstream vs. **67.4k pairs/s** single-threaded (14.8 µs mean) and **244k pairs/s** batched (~6,000x).
+* **50k fuzz run** (`benches/fuzz_50k.py`): 0 panics, 0 hangs, 0.21 ms p99, 6.7 ms worst-case across deep nesting, large exponents, nested sums, and symbolic matrix chains.
 
 ## Notable differences from `huggingface/Math-Verify`
 

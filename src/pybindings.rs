@@ -11,7 +11,7 @@ use num_bigint::BigInt;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyBaseException, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyInt, PyList};
+use pyo3::types::{PyAny, PyBool, PyInt, PyList, PyString};
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
 
@@ -524,8 +524,42 @@ fn verify_batch(
     }))
 }
 
+/// Pack a Python iterable of strings into a single contiguous UTF-8 arena + `(start, end)` spans.
+/// Turns N individual heap `String` allocations into 1 single allocation under the GIL (zero `unsafe`).
+fn pack_str_arena(seq: &Bound<'_, PyAny>) -> PyResult<(String, Vec<(usize, usize)>)> {
+    if let Ok(list) = seq.downcast::<PyList>() {
+        let n = list.len();
+        let mut total_bytes = 0usize;
+        for item in list.iter() {
+            let s = item.downcast::<PyString>()?;
+            total_bytes += s.to_str()?.len();
+        }
+        let mut arena = String::with_capacity(total_bytes);
+        let mut spans = Vec::with_capacity(n);
+        for item in list.iter() {
+            let s = item.downcast::<PyString>()?;
+            let slice = s.to_str()?;
+            let start = arena.len();
+            arena.push_str(slice);
+            spans.push((start, arena.len()));
+        }
+        return Ok((arena, spans));
+    }
+    let mut arena = String::new();
+    let mut spans = Vec::new();
+    for item in seq.try_iter()? {
+        let item = item?;
+        let s = item.downcast::<PyString>()?;
+        let slice = s.to_str()?;
+        let start = arena.len();
+        arena.push_str(slice);
+        spans.push((start, arena.len()));
+    }
+    Ok((arena, spans))
+}
+
 /// High-throughput, GIL-free, Rayon-parallel batch parse + verify for RLVR rollouts.
-/// Takes equal-length lists of raw gold strings and model prediction strings, returns `list[bool]`.
+/// Takes equal-length sequences of raw gold strings and model prediction strings, returns `list[bool]`.
 #[pyfunction]
 #[pyo3(signature = (
     golds,
@@ -541,8 +575,8 @@ fn verify_batch(
 #[allow(clippy::too_many_arguments)]
 fn parse_and_verify_batch(
     py: Python<'_>,
-    golds: Vec<String>,
-    preds: Vec<String>,
+    golds: &Bound<'_, PyAny>,
+    preds: &Bound<'_, PyAny>,
     extraction_config: Option<&Bound<'_, PyAny>>,
     fallback_mode: &str,
     extraction_mode: &str,
@@ -551,11 +585,13 @@ fn parse_and_verify_batch(
     strict: bool,
     allow_set_relation_comp: bool,
 ) -> PyResult<Vec<bool>> {
-    if golds.len() != preds.len() {
+    let (g_arena, g_spans) = pack_str_arena(golds)?;
+    let (p_arena, p_spans) = pack_str_arena(preds)?;
+    if g_spans.len() != p_spans.len() {
         return Err(PyValueError::new_err(format!(
             "golds (len {}) and preds (len {}) must have the same length",
-            golds.len(),
-            preds.len()
+            g_spans.len(),
+            p_spans.len()
         )));
     }
     let targets = extract_targets(extraction_config)?;
@@ -571,10 +607,12 @@ fn parse_and_verify_batch(
     };
 
     let results = py.allow_threads(|| {
-        golds
+        g_spans
             .par_iter()
-            .zip(preds.par_iter())
-            .map(|(g, p)| {
+            .zip(p_spans.par_iter())
+            .map(|(&(gs, ge), &(ps, pe))| {
+                let g = &g_arena[gs..ge];
+                let p = &p_arena[ps..pe];
                 let gp = extract_and_parse(g, &targets, fb, em, &cfg.budget);
                 let pp = extract_and_parse(p, &targets, fb, em, &cfg.budget);
                 verify_items(&gp, &pp, &cfg)
@@ -584,7 +622,7 @@ fn parse_and_verify_batch(
     Ok(results)
 }
 
-/// High-throughput, GIL-free batch `parse()` across a list of model outputs.
+/// High-throughput, GIL-free batch `parse()` across a sequence of model outputs.
 #[pyfunction]
 #[pyo3(signature = (
     preds,
@@ -594,20 +632,21 @@ fn parse_and_verify_batch(
 ))]
 fn parse_batch(
     py: Python<'_>,
-    preds: Vec<String>,
+    preds: &Bound<'_, PyAny>,
     extraction_config: Option<&Bound<'_, PyAny>>,
     fallback_mode: &str,
     extraction_mode: &str,
 ) -> PyResult<Vec<Vec<PyObject>>> {
+    let (p_arena, p_spans) = pack_str_arena(preds)?;
     let targets = extract_targets(extraction_config)?;
     let fb = parse_fallback_mode(fallback_mode)?;
     let em = parse_extraction_mode(extraction_mode)?;
     let budget = BudgetConfig::default();
 
     let parsed: Vec<Vec<ParsedItem>> = py.allow_threads(|| {
-        preds
+        p_spans
             .par_iter()
-            .map(|p| extract_and_parse(p, &targets, fb, em, &budget))
+            .map(|&(ps, pe)| extract_and_parse(&p_arena[ps..pe], &targets, fb, em, &budget))
             .collect()
     });
 

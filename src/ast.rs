@@ -565,6 +565,245 @@ impl Expr {
         }
     }
 
+    /// Zero-allocation deterministic total structural ordering for sorting commutative `Add`/`Mul` terms.
+    pub fn cmp_structural(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        fn tag(e: &Expr) -> u8 {
+            match e {
+                Expr::Int(_) => 0,
+                Expr::Rational(_) => 1,
+                Expr::Float(_, _) => 2,
+                Expr::Percent(_) => 3,
+                Expr::Const(_) => 4,
+                Expr::Symbol(_) => 5,
+                Expr::UndefinedFunc { .. } => 6,
+                Expr::Neg(_) => 7,
+                Expr::Add(_) => 8,
+                Expr::Mul(_) => 9,
+                Expr::Div(_, _) => 10,
+                Expr::Pow(_, _) => 11,
+                Expr::Func { .. } => 12,
+                Expr::PlusMinus(_, _) => 13,
+                Expr::Sum { .. } => 14,
+                Expr::Prod { .. } => 15,
+                Expr::Integral { .. } => 16,
+                Expr::Derivative { .. } => 17,
+                Expr::Limit { .. } => 18,
+                Expr::Piecewise(_) => 19,
+                Expr::Transpose(_) => 20,
+                Expr::Matrix { .. } => 21,
+                Expr::Tuple(_) => 22,
+                Expr::FiniteSet(_) => 23,
+                Expr::Interval { .. } => 24,
+                Expr::Union(_) => 25,
+                Expr::Intersection(_) => 26,
+                Expr::SetDiff(_, _) => 27,
+                Expr::EmptySet => 28,
+                Expr::Relation { .. } => 29,
+                Expr::And(_) => 30,
+            }
+        }
+        fn cmp_slice(a: &[Expr], b: &[Expr]) -> Ordering {
+            a.len().cmp(&b.len()).then_with(|| {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let c = x.cmp_structural(y);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+                Ordering::Equal
+            })
+        }
+        fn cmp_opt(a: Option<&Expr>, b: Option<&Expr>) -> Ordering {
+            match (a, b) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(x), Some(y)) => x.cmp_structural(y),
+            }
+        }
+
+        let ta = tag(self);
+        let tb = tag(other);
+        if ta != tb {
+            return ta.cmp(&tb);
+        }
+        match (self, other) {
+            (Expr::Int(a), Expr::Int(b)) => a.cmp(b),
+            (Expr::Rational(a), Expr::Rational(b)) => a.cmp(b),
+            (Expr::Float(fa, sa), Expr::Float(fb, sb)) => fa.total_cmp(fb).then_with(|| sa.cmp(sb)),
+            (Expr::Percent(a), Expr::Percent(b))
+            | (Expr::Neg(a), Expr::Neg(b))
+            | (Expr::Transpose(a), Expr::Transpose(b)) => a.cmp_structural(b),
+            (Expr::Const(a), Expr::Const(b)) => a.cmp(b),
+            (Expr::Symbol(a), Expr::Symbol(b)) => a.cmp(b),
+            (
+                Expr::UndefinedFunc { name: n1, args: a1 },
+                Expr::UndefinedFunc { name: n2, args: a2 },
+            ) => n1.cmp(n2).then_with(|| cmp_slice(a1, a2)),
+            (Expr::Add(a), Expr::Add(b))
+            | (Expr::Mul(a), Expr::Mul(b))
+            | (Expr::Tuple(a), Expr::Tuple(b))
+            | (Expr::FiniteSet(a), Expr::FiniteSet(b))
+            | (Expr::Union(a), Expr::Union(b))
+            | (Expr::Intersection(a), Expr::Intersection(b))
+            | (Expr::And(a), Expr::And(b)) => cmp_slice(a, b),
+            (Expr::Div(a1, b1), Expr::Div(a2, b2))
+            | (Expr::Pow(a1, b1), Expr::Pow(a2, b2))
+            | (Expr::PlusMinus(a1, b1), Expr::PlusMinus(a2, b2))
+            | (Expr::SetDiff(a1, b1), Expr::SetDiff(a2, b2)) => {
+                a1.cmp_structural(a2).then_with(|| b1.cmp_structural(b2))
+            }
+            (Expr::Func { kind: k1, args: a1 }, Expr::Func { kind: k2, args: a2 }) => {
+                k1.cmp(k2).then_with(|| cmp_slice(a1, a2))
+            }
+            (
+                Expr::Sum {
+                    var: v1,
+                    lower: l1,
+                    upper: u1,
+                    body: b1,
+                },
+                Expr::Sum {
+                    var: v2,
+                    lower: l2,
+                    upper: u2,
+                    body: b2,
+                },
+            )
+            | (
+                Expr::Prod {
+                    var: v1,
+                    lower: l1,
+                    upper: u1,
+                    body: b1,
+                },
+                Expr::Prod {
+                    var: v2,
+                    lower: l2,
+                    upper: u2,
+                    body: b2,
+                },
+            ) => v1
+                .cmp(v2)
+                .then_with(|| l1.cmp_structural(l2))
+                .then_with(|| u1.cmp_structural(u2))
+                .then_with(|| b1.cmp_structural(b2)),
+            (
+                Expr::Integral {
+                    var: v1,
+                    lower: l1,
+                    upper: u1,
+                    body: b1,
+                },
+                Expr::Integral {
+                    var: v2,
+                    lower: l2,
+                    upper: u2,
+                    body: b2,
+                },
+            ) => v1
+                .cmp(v2)
+                .then_with(|| cmp_opt(l1.as_deref(), l2.as_deref()))
+                .then_with(|| cmp_opt(u1.as_deref(), u2.as_deref()))
+                .then_with(|| b1.cmp_structural(b2)),
+            (
+                Expr::Derivative {
+                    var: v1,
+                    order: o1,
+                    body: b1,
+                },
+                Expr::Derivative {
+                    var: v2,
+                    order: o2,
+                    body: b2,
+                },
+            ) => v1
+                .cmp(v2)
+                .then_with(|| o1.cmp(o2))
+                .then_with(|| b1.cmp_structural(b2)),
+            (
+                Expr::Limit {
+                    var: v1,
+                    point: p1,
+                    dir: d1,
+                    body: b1,
+                },
+                Expr::Limit {
+                    var: v2,
+                    point: p2,
+                    dir: d2,
+                    body: b2,
+                },
+            ) => v1
+                .cmp(v2)
+                .then_with(|| d1.cmp(d2))
+                .then_with(|| p1.cmp_structural(p2))
+                .then_with(|| b1.cmp_structural(b2)),
+            (Expr::Piecewise(a), Expr::Piecewise(b)) => a.len().cmp(&b.len()).then_with(|| {
+                for ((v1, c1), (v2, c2)) in a.iter().zip(b.iter()) {
+                    let ord = v1
+                        .cmp_structural(v2)
+                        .then_with(|| cmp_opt(c1.as_ref(), c2.as_ref()));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            }),
+            (
+                Expr::Matrix {
+                    rows: r1,
+                    cols: c1,
+                    data: d1,
+                },
+                Expr::Matrix {
+                    rows: r2,
+                    cols: c2,
+                    data: d2,
+                },
+            ) => r1
+                .cmp(r2)
+                .then_with(|| c1.cmp(c2))
+                .then_with(|| cmp_slice(d1, d2)),
+            (
+                Expr::Interval {
+                    start: s1,
+                    end: e1,
+                    left_open: lo1,
+                    right_open: ro1,
+                },
+                Expr::Interval {
+                    start: s2,
+                    end: e2,
+                    left_open: lo2,
+                    right_open: ro2,
+                },
+            ) => lo1
+                .cmp(lo2)
+                .then_with(|| ro1.cmp(ro2))
+                .then_with(|| s1.cmp_structural(s2))
+                .then_with(|| e1.cmp_structural(e2)),
+            (
+                Expr::Relation {
+                    op: o1,
+                    lhs: l1,
+                    rhs: r1,
+                },
+                Expr::Relation {
+                    op: o2,
+                    lhs: l2,
+                    rhs: r2,
+                },
+            ) => o1
+                .cmp(o2)
+                .then_with(|| l1.cmp_structural(l2))
+                .then_with(|| r1.cmp_structural(r2)),
+            (Expr::EmptySet, Expr::EmptySet) => Ordering::Equal,
+            _ => Ordering::Equal,
+        }
+    }
+
     /// True if the expression contains discontinuous step functions (`floor`, `ceil`, `sign`).
     pub fn contains_discontinuous_step(&self) -> bool {
         match self {

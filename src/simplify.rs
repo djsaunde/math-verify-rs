@@ -127,7 +127,7 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             if rest.len() == 1 {
                 return rest.into_iter().next().unwrap();
             }
-            rest.sort_by_key(|e| e.to_string());
+            rest.sort_by(Expr::cmp_structural);
             Expr::Add(rest)
         }
 
@@ -212,7 +212,7 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             if has_const && const_prod == -BigRational::one() && rest.len() == 1 {
                 return Expr::Neg(Box::new(rest.into_iter().next().unwrap()));
             }
-            rest.sort_by_key(|e| e.to_string());
+            rest.sort_by(Expr::cmp_structural);
             if has_const && !const_prod.is_one() {
                 rest.insert(0, rational_to_expr(const_prod));
             }
