@@ -31,6 +31,6 @@ jobs:
       - name: Build & install release wheel
         run: |
           maturin build --release --out dist
-          python -m pip install --force-reinstall dist/*.whl
+          python -m pip install --no-index --find-links dist --force-reinstall math-verify-rs
       - name: Run pytest suite
         run: python -m pytest -v tests/
