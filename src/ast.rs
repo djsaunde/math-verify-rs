@@ -1,0 +1,730 @@
+//! Compact mathematical AST representing numbers, expressions, matrices, sets, intervals, and relations.
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::Zero;
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MathConst {
+    Pi,
+    E,
+    I,
+    EulerGamma,
+    Infinity,
+    NegInfinity,
+    ComplexInfinity, // zoo
+    NaN,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FuncKind {
+    Sin,
+    Cos,
+    Tan,
+    Cot,
+    Sec,
+    Csc,
+    Asin,
+    Acos,
+    Atan,
+    Acot,
+    Asec,
+    Acsc,
+    Sinh,
+    Cosh,
+    Tanh,
+    Coth,
+    Sech,
+    Csch,
+    Asinh,
+    Acosh,
+    Atanh,
+    Exp,
+    Ln,
+    Log,   // 1 arg = ln or log10? In latex2sympy2: \log(x) is log10 or ln; \log_b(x) has 2 args (val, base)
+    Log10,
+    Sqrt,
+    Cbrt,
+    Abs,
+    Floor,
+    Ceil,
+    Factorial,
+    Gamma,
+    Binom, // 2 args
+    Gcd,
+    Lcm,
+    Max,
+    Min,
+    Re,
+    Im,
+    Arg,
+    Conjugate,
+    Det,
+    Trace,
+    Rank,
+    Mod,
+    Sign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RelOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl RelOp {
+    pub fn flip(self) -> Self {
+        match self {
+            RelOp::Eq => RelOp::Eq,
+            RelOp::Ne => RelOp::Ne,
+            RelOp::Lt => RelOp::Gt,
+            RelOp::Le => RelOp::Ge,
+            RelOp::Gt => RelOp::Lt,
+            RelOp::Ge => RelOp::Le,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// Exact arbitrary-precision integer.
+    Int(BigInt),
+    /// Exact arbitrary-precision rational (always reduced, denom > 0).
+    Rational(BigRational),
+    /// Floating-point decimal number (retains exact original decimal text for exact rounding).
+    Float(f64, String),
+    /// Percentage wrapper: represents `inner * (1/100)` while remembering it was written as a percentage,
+    /// matching `latex2sympy2_extended`'s `x * UnevaluatedExpr(Rational(1, 100))` semantics.
+    Percent(Box<Expr>),
+    /// Named mathematical constant.
+    Const(MathConst),
+    /// Variable or text symbol (e.g. `x`, `a_1`, `Evelyn`, `odd`).
+    Symbol(String),
+    /// Undefined function call (e.g. `f(x)`, `W(n)`).
+    UndefinedFunc { name: String, args: Vec<Expr> },
+    /// Unary negation.
+    Neg(Box<Expr>),
+    /// N-ary addition.
+    Add(Vec<Expr>),
+    /// N-ary multiplication.
+    Mul(Vec<Expr>),
+    /// Binary division.
+    Div(Box<Expr>, Box<Expr>),
+    /// Binary exponentiation `base ^ exp`.
+    Pow(Box<Expr>, Box<Expr>),
+    /// Built-in mathematical function call.
+    Func { kind: FuncKind, args: Vec<Expr> },
+    /// Plus-minus operator `a ± b` (expands to FiniteSet `{a+b, a-b}`).
+    PlusMinus(Box<Expr>, Box<Expr>),
+    /// Symbolic summation `\sum_{var=lower}^{upper} body`.
+    Sum {
+        var: String,
+        lower: Box<Expr>,
+        upper: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// Symbolic product `\prod_{var=lower}^{upper} body`.
+    Prod {
+        var: String,
+        lower: Box<Expr>,
+        upper: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// Symbolic integral `\int_{lower}^{upper} body d var`.
+    Integral {
+        var: Option<String>,
+        lower: Option<Box<Expr>>,
+        upper: Option<Box<Expr>>,
+        body: Box<Expr>,
+    },
+    /// Symbolic derivative `d/d(var) body`.
+    Derivative {
+        var: String,
+        order: u32,
+        body: Box<Expr>,
+    },
+    /// Symbolic limit `\lim_{var -> point} body`.
+    Limit {
+        var: String,
+        point: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// 2D matrix stored row-major.
+    Matrix {
+        rows: usize,
+        cols: usize,
+        data: Vec<Expr>,
+    },
+    /// Ordered tuple `(a, b, ...)`.
+    Tuple(Vec<Expr>),
+    /// Finite set `{a, b, ...}` (preserves insertion order in `_unsorted` for Tuple-FiniteSet comparisons).
+    FiniteSet(Vec<Expr>),
+    /// Real interval `[a, b]`, `(a, b)`, etc.
+    Interval {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        left_open: bool,
+        right_open: bool,
+    },
+    /// Set union `A U B`.
+    Union(Vec<Expr>),
+    /// Set intersection `A ∩ B`.
+    Intersection(Vec<Expr>),
+    /// Set difference `A \ B`.
+    SetDiff(Box<Expr>, Box<Expr>),
+    /// Empty set `∅`.
+    EmptySet,
+    /// Binary relation `lhs op rhs` (`=`, `!=`, `<`, `<=`, `>`, `>=`).
+    Relation {
+        op: RelOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    /// Conjunction of relations (e.g. `1 <= |z| <= 3/2` or `x = 1 = 2`).
+    And(Vec<Expr>),
+}
+
+/// A parsed item returned by `parse()` — either a parsed mathematical expression or a raw fallback string.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedItem {
+    Expr(Expr),
+    Str(String),
+}
+
+impl Expr {
+    pub fn int(v: i64) -> Self {
+        Expr::Int(BigInt::from(v))
+    }
+
+    pub fn zero() -> Self {
+        Expr::Int(BigInt::zero())
+    }
+
+    pub fn one() -> Self {
+        Expr::Int(BigInt::from(1))
+    }
+
+    pub fn is_zero(&self) -> bool {
+        match self {
+            Expr::Int(n) => n.is_zero(),
+            Expr::Rational(r) => r.is_zero(),
+            Expr::Float(f, _) => *f == 0.0,
+            _ => false,
+        }
+    }
+
+    pub fn is_set_like(&self) -> bool {
+        matches!(
+            self,
+            Expr::FiniteSet(_)
+                | Expr::Interval { .. }
+                | Expr::Union(_)
+                | Expr::Intersection(_)
+                | Expr::SetDiff(_, _)
+                | Expr::EmptySet
+        )
+    }
+
+    pub fn is_set_or_tuple(&self) -> bool {
+        self.is_set_like() || matches!(self, Expr::Tuple(_))
+    }
+
+    pub fn is_relation(&self) -> bool {
+        match self {
+            Expr::Relation { .. } => true,
+            Expr::And(items) => !items.is_empty() && items.iter().all(|e| matches!(e, Expr::Relation { .. })),
+            _ => false,
+        }
+    }
+
+    pub fn is_equation(&self) -> bool {
+        match self {
+            Expr::Relation { op: RelOp::Eq, .. } => true,
+            Expr::And(items) => {
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|e| matches!(e, Expr::Relation { op: RelOp::Eq, .. }))
+            }
+            _ => false,
+        }
+    }
+
+    /// True if the expression consists purely of symbols, undefined function calls,
+    /// tuple/set of symbols, ratios/abs of symbols (mirrors `is_expr_of_only_symbols` in latex2sympy2_extended).
+    pub fn is_only_symbols(&self) -> bool {
+        match self {
+            Expr::Symbol(_) => true,
+            Expr::Const(MathConst::E) | Expr::Const(MathConst::I) => true,
+            Expr::UndefinedFunc { args, .. } => args.iter().all(|a| a.is_only_symbols() || matches!(a, Expr::Int(_))),
+            Expr::Func { kind: FuncKind::Abs, args } => args.iter().all(|a| a.is_only_symbols()),
+            Expr::Mul(args) => args.iter().all(|a| a.is_only_symbols()),
+            Expr::Div(a, b) => a.is_only_symbols() && b.is_only_symbols(),
+            Expr::Tuple(args) | Expr::FiniteSet(args) => {
+                !args.is_empty() && args.iter().all(|a| a.is_only_symbols())
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_assignment_relation(&self) -> bool {
+        match self {
+            Expr::Relation {
+                op: RelOp::Eq,
+                lhs,
+                ..
+            } => lhs.is_only_symbols(),
+            Expr::And(items) if !items.is_empty() => {
+                items
+                    .iter()
+                    .all(|e| matches!(e, Expr::Relation { op: RelOp::Eq, .. }))
+                    && matches!(&items[0], Expr::Relation { lhs, .. } if lhs.is_only_symbols())
+            }
+            _ => false,
+        }
+    }
+
+    pub fn contains_nan_or_zoo(&self) -> bool {
+        matches!(self, Expr::Const(MathConst::NaN) | Expr::Const(MathConst::ComplexInfinity))
+    }
+
+    /// Collect all free variable names (excluding bound sum/prod/integral/limit variables).
+    pub fn free_symbols(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_free_symbols(&mut out, &BTreeSet::new());
+        out
+    }
+
+    fn collect_free_symbols(&self, out: &mut BTreeSet<String>, bound: &BTreeSet<String>) {
+        match self {
+            Expr::Symbol(s) => {
+                if !bound.contains(s) {
+                    out.insert(s.clone());
+                }
+            }
+            Expr::UndefinedFunc { args, .. } => {
+                for a in args {
+                    a.collect_free_symbols(out, bound);
+                }
+            }
+            Expr::Neg(a) | Expr::Percent(a) => a.collect_free_symbols(out, bound),
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::Union(v)
+            | Expr::Intersection(v)
+            | Expr::And(v) => {
+                for a in v {
+                    a.collect_free_symbols(out, bound);
+                }
+            }
+            Expr::Func { args, .. } => {
+                for a in args {
+                    a.collect_free_symbols(out, bound);
+                }
+            }
+            Expr::Div(a, b)
+            | Expr::Pow(a, b)
+            | Expr::PlusMinus(a, b)
+            | Expr::SetDiff(a, b) => {
+                a.collect_free_symbols(out, bound);
+                b.collect_free_symbols(out, bound);
+            }
+            Expr::Relation { lhs, rhs, .. } => {
+                lhs.collect_free_symbols(out, bound);
+                rhs.collect_free_symbols(out, bound);
+            }
+            Expr::Interval { start, end, .. } => {
+                start.collect_free_symbols(out, bound);
+                end.collect_free_symbols(out, bound);
+            }
+            Expr::Matrix { data, .. } => {
+                for a in data {
+                    a.collect_free_symbols(out, bound);
+                }
+            }
+            Expr::Sum {
+                var,
+                lower,
+                upper,
+                body,
+            }
+            | Expr::Prod {
+                var,
+                lower,
+                upper,
+                body,
+            } => {
+                lower.collect_free_symbols(out, bound);
+                upper.collect_free_symbols(out, bound);
+                let mut inner = bound.clone();
+                inner.insert(var.clone());
+                body.collect_free_symbols(out, &inner);
+            }
+            Expr::Integral {
+                var,
+                lower,
+                upper,
+                body,
+            } => {
+                if let Some(l) = lower {
+                    l.collect_free_symbols(out, bound);
+                }
+                if let Some(u) = upper {
+                    u.collect_free_symbols(out, bound);
+                }
+                let mut inner = bound.clone();
+                if let Some(v) = var {
+                    inner.insert(v.clone());
+                }
+                body.collect_free_symbols(out, &inner);
+            }
+            Expr::Derivative { var, body, .. } => {
+                body.collect_free_symbols(out, bound);
+                if !bound.contains(var) {
+                    out.insert(var.clone());
+                }
+            }
+            Expr::Limit { var, point, body } => {
+                point.collect_free_symbols(out, bound);
+                let mut inner = bound.clone();
+                inner.insert(var.clone());
+                body.collect_free_symbols(out, &inner);
+            }
+            Expr::Int(_)
+            | Expr::Rational(_)
+            | Expr::Float(_, _)
+            | Expr::Const(_)
+            | Expr::EmptySet => {}
+        }
+    }
+
+    /// Substitute symbol names according to `map`.
+    pub fn substitute_symbols(&self, map: &std::collections::HashMap<String, String>) -> Expr {
+        match self {
+            Expr::Symbol(s) => Expr::Symbol(map.get(s).cloned().unwrap_or_else(|| s.clone())),
+            Expr::UndefinedFunc { name, args } => Expr::UndefinedFunc {
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute_symbols(map)).collect(),
+            },
+            Expr::Neg(a) => Expr::Neg(Box::new(a.substitute_symbols(map))),
+            Expr::Percent(a) => Expr::Percent(Box::new(a.substitute_symbols(map))),
+            Expr::Add(v) => Expr::Add(v.iter().map(|a| a.substitute_symbols(map)).collect()),
+            Expr::Mul(v) => Expr::Mul(v.iter().map(|a| a.substitute_symbols(map)).collect()),
+            Expr::Div(a, b) => Expr::Div(
+                Box::new(a.substitute_symbols(map)),
+                Box::new(b.substitute_symbols(map)),
+            ),
+            Expr::Pow(a, b) => Expr::Pow(
+                Box::new(a.substitute_symbols(map)),
+                Box::new(b.substitute_symbols(map)),
+            ),
+            Expr::PlusMinus(a, b) => Expr::PlusMinus(
+                Box::new(a.substitute_symbols(map)),
+                Box::new(b.substitute_symbols(map)),
+            ),
+            Expr::Func { kind, args } => Expr::Func {
+                kind: *kind,
+                args: args.iter().map(|a| a.substitute_symbols(map)).collect(),
+            },
+            Expr::Matrix { rows, cols, data } => Expr::Matrix {
+                rows: *rows,
+                cols: *cols,
+                data: data.iter().map(|a| a.substitute_symbols(map)).collect(),
+            },
+            Expr::Tuple(v) => Expr::Tuple(v.iter().map(|a| a.substitute_symbols(map)).collect()),
+            Expr::FiniteSet(v) => {
+                Expr::FiniteSet(v.iter().map(|a| a.substitute_symbols(map)).collect())
+            }
+            Expr::Interval {
+                start,
+                end,
+                left_open,
+                right_open,
+            } => Expr::Interval {
+                start: Box::new(start.substitute_symbols(map)),
+                end: Box::new(end.substitute_symbols(map)),
+                left_open: *left_open,
+                right_open: *right_open,
+            },
+            Expr::Union(v) => Expr::Union(v.iter().map(|a| a.substitute_symbols(map)).collect()),
+            Expr::Intersection(v) => {
+                Expr::Intersection(v.iter().map(|a| a.substitute_symbols(map)).collect())
+            }
+            Expr::SetDiff(a, b) => Expr::SetDiff(
+                Box::new(a.substitute_symbols(map)),
+                Box::new(b.substitute_symbols(map)),
+            ),
+            Expr::Relation { op, lhs, rhs } => Expr::Relation {
+                op: *op,
+                lhs: Box::new(lhs.substitute_symbols(map)),
+                rhs: Box::new(rhs.substitute_symbols(map)),
+            },
+            Expr::And(v) => Expr::And(v.iter().map(|a| a.substitute_symbols(map)).collect()),
+            Expr::Sum {
+                var,
+                lower,
+                upper,
+                body,
+            } => {
+                let mut inner = map.clone();
+                inner.remove(var);
+                Expr::Sum {
+                    var: var.clone(),
+                    lower: Box::new(lower.substitute_symbols(map)),
+                    upper: Box::new(upper.substitute_symbols(map)),
+                    body: Box::new(body.substitute_symbols(&inner)),
+                }
+            }
+            Expr::Prod {
+                var,
+                lower,
+                upper,
+                body,
+            } => {
+                let mut inner = map.clone();
+                inner.remove(var);
+                Expr::Prod {
+                    var: var.clone(),
+                    lower: Box::new(lower.substitute_symbols(map)),
+                    upper: Box::new(upper.substitute_symbols(map)),
+                    body: Box::new(body.substitute_symbols(&inner)),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Unwrap undefined function calls like `f(x)` into `Symbol("f_x")`, matching `grader.py::unwrap_fcs`.
+    pub fn unwrap_undefined_funcs(&self) -> Expr {
+        match self {
+            Expr::UndefinedFunc { name, args } => {
+                let parts: Vec<String> = args
+                    .iter()
+                    .map(|a| a.unwrap_undefined_funcs().to_string())
+                    .collect();
+                Expr::Symbol(format!("{}_{}", name, parts.join("_")))
+            }
+            Expr::Neg(a) => Expr::Neg(Box::new(a.unwrap_undefined_funcs())),
+            Expr::Percent(a) => Expr::Percent(Box::new(a.unwrap_undefined_funcs())),
+            Expr::Add(v) => Expr::Add(v.iter().map(|a| a.unwrap_undefined_funcs()).collect()),
+            Expr::Mul(v) => Expr::Mul(v.iter().map(|a| a.unwrap_undefined_funcs()).collect()),
+            Expr::Div(a, b) => Expr::Div(
+                Box::new(a.unwrap_undefined_funcs()),
+                Box::new(b.unwrap_undefined_funcs()),
+            ),
+            Expr::Pow(a, b) => Expr::Pow(
+                Box::new(a.unwrap_undefined_funcs()),
+                Box::new(b.unwrap_undefined_funcs()),
+            ),
+            Expr::Func { kind, args } => Expr::Func {
+                kind: *kind,
+                args: args.iter().map(|a| a.unwrap_undefined_funcs()).collect(),
+            },
+            Expr::Relation { op, lhs, rhs } => Expr::Relation {
+                op: *op,
+                lhs: Box::new(lhs.unwrap_undefined_funcs()),
+                rhs: Box::new(rhs.unwrap_undefined_funcs()),
+            },
+            Expr::And(v) => Expr::And(v.iter().map(|a| a.unwrap_undefined_funcs()).collect()),
+            Expr::Tuple(v) => Expr::Tuple(v.iter().map(|a| a.unwrap_undefined_funcs()).collect()),
+            Expr::FiniteSet(v) => {
+                Expr::FiniteSet(v.iter().map(|a| a.unwrap_undefined_funcs()).collect())
+            }
+            other => other.clone(),
+        }
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Expr::Int(n) => write!(f, "{}", n),
+            Expr::Rational(r) => {
+                if r.denom() == &BigInt::from(1) {
+                    write!(f, "{}", r.numer())
+                } else {
+                    write!(f, "({}/{})", r.numer(), r.denom())
+                }
+            }
+            Expr::Float(_, s) => write!(f, "{}", s),
+            Expr::Percent(inner) => write!(f, "{}%", inner),
+            Expr::Const(c) => match c {
+                MathConst::Pi => write!(f, "pi"),
+                MathConst::E => write!(f, "E"),
+                MathConst::I => write!(f, "I"),
+                MathConst::EulerGamma => write!(f, "EulerGamma"),
+                MathConst::Infinity => write!(f, "oo"),
+                MathConst::NegInfinity => write!(f, "-oo"),
+                MathConst::ComplexInfinity => write!(f, "zoo"),
+                MathConst::NaN => write!(f, "nan"),
+            },
+            Expr::Symbol(s) => write!(f, "{}", s),
+            Expr::UndefinedFunc { name, args } => {
+                write!(f, "{}(", name)?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
+            Expr::Neg(a) => write!(f, "(-{})", a),
+            Expr::Add(v) => {
+                write!(f, "(")?;
+                for (i, a) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " + ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
+            Expr::Mul(v) => {
+                write!(f, "(")?;
+                for (i, a) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " * ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
+            Expr::Div(a, b) => write!(f, "({} / {})", a, b),
+            Expr::Pow(a, b) => write!(f, "({} ** {})", a, b),
+            Expr::PlusMinus(a, b) => write!(f, "({} +- {})", a, b),
+            Expr::Func { kind, args } => {
+                write!(f, "{:?}(", kind)?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
+            Expr::Sum {
+                var,
+                lower,
+                upper,
+                body,
+            } => write!(f, "Sum({}, ({}, {}, {}))", body, var, lower, upper),
+            Expr::Prod {
+                var,
+                lower,
+                upper,
+                body,
+            } => write!(f, "Prod({}, ({}, {}, {}))", body, var, lower, upper),
+            Expr::Integral {
+                var,
+                lower,
+                upper,
+                body,
+            } => write!(
+                f,
+                "Integral({}, ({:?}, {:?}, {:?}))",
+                body, var, lower, upper
+            ),
+            Expr::Derivative { var, order, body } => {
+                write!(f, "Derivative({}, ({}, {}))", body, var, order)
+            }
+            Expr::Limit { var, point, body } => {
+                write!(f, "Limit({}, {}, {})", body, var, point)
+            }
+            Expr::Matrix { rows, cols, data } => {
+                write!(f, "Matrix({}x{}, [", rows, cols)?;
+                for (i, a) in data.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, "])")
+            }
+            Expr::Tuple(v) => {
+                write!(f, "(")?;
+                for (i, a) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
+            Expr::FiniteSet(v) => {
+                write!(f, "{{")?;
+                for (i, a) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, "}}")
+            }
+            Expr::Interval {
+                start,
+                end,
+                left_open,
+                right_open,
+            } => {
+                write!(
+                    f,
+                    "{}{}, {}{}",
+                    if *left_open { "(" } else { "[" },
+                    start,
+                    end,
+                    if *right_open { ")" } else { "]" }
+                )
+            }
+            Expr::Union(v) => {
+                for (i, a) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " U ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                Ok(())
+            }
+            Expr::Intersection(v) => {
+                for (i, a) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " & ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                Ok(())
+            }
+            Expr::SetDiff(a, b) => write!(f, "({} \\ {})", a, b),
+            Expr::EmptySet => write!(f, "EmptySet"),
+            Expr::Relation { op, lhs, rhs } => {
+                let sym = match op {
+                    RelOp::Eq => "=",
+                    RelOp::Ne => "!=",
+                    RelOp::Lt => "<",
+                    RelOp::Le => "<=",
+                    RelOp::Gt => ">",
+                    RelOp::Ge => ">=",
+                };
+                write!(f, "({} {} {})", lhs, sym, rhs)
+            }
+            Expr::And(v) => {
+                write!(f, "(")?;
+                for (i, a) in v.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " & ")?;
+                    }
+                    write!(f, "{}", a)?;
+                }
+                write!(f, ")")
+            }
+        }
+    }
+}

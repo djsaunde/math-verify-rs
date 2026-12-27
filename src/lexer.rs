@@ -1,0 +1,638 @@
+//! Fast, allocation-light, budget-bounded LaTeX and plain-math tokenizer.
+
+use crate::config::BudgetConfig;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    BudgetExceeded(&'static str),
+    UnexpectedToken(String),
+    UnexpectedEof,
+    InvalidSyntax(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Token {
+    /// Raw numeric literal text (integer or decimal, commas stripped for thousands).
+    Number(String),
+    /// Single-letter variable or multi-letter identifier (from `\text{...}` or plain words).
+    Ident(String),
+    /// Explicit `\text{...}` content (preserved as single symbol unless stripped).
+    Text(String),
+    /// LaTeX command without leading backslash, e.g. `frac`, `sqrt`, `sin`, `pi`, `infty`.
+    Cmd(String),
+    /// Environment markers `\begin{name}` / `\end{name}`.
+    BeginEnv(String),
+    EndEnv(String),
+    /// Matrix row separator `\\`.
+    RowSep,
+    /// Matrix column separator `&`.
+    ColSep,
+    /// Explicit set braces `\{` and `\}`.
+    LSetBrace,
+    RSetBrace,
+    /// Grouping braces `{` and `}`.
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LAngle,
+    RAngle,
+    Pipe,
+    LFloor,
+    RFloor,
+    LCeil,
+    RCeil,
+    Plus,
+    Minus,
+    PlusMinus,
+    MinusPlus,
+    Star,
+    Slash,
+    Caret,
+    Underscore,
+    Bang,
+    Percent,
+    Comma,
+    Semicolon,
+    Colon,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Approx,
+    In,
+    Cup,
+    Cap,
+    SetMinus,
+    EmptySet,
+    To,
+    Degree,
+    /// Double-star `**` from plain expressions.
+    DoubleStar,
+}
+
+/// Multi-letter math words recognized without a leading backslash.
+fn match_bare_keyword(s: &str) -> Option<(&'static str, usize)> {
+    const KEYWORDS: &[(&str, &str)] = &[
+        ("arcsin", "arcsin"),
+        ("arccos", "arccos"),
+        ("arctan", "arctan"),
+        ("arccot", "arccot"),
+        ("arcsec", "arcsec"),
+        ("arccsc", "arccsc"),
+        ("arsinh", "arsinh"),
+        ("arcosh", "arcosh"),
+        ("artanh", "artanh"),
+        ("floor", "floor"),
+        ("ceil", "ceil"),
+        ("sqrt", "sqrt"),
+        ("cbrt", "cbrt"),
+        ("sinh", "sinh"),
+        ("cosh", "cosh"),
+        ("tanh", "tanh"),
+        ("coth", "coth"),
+        ("sech", "sech"),
+        ("csch", "csch"),
+        ("sin", "sin"),
+        ("cos", "cos"),
+        ("tan", "tan"),
+        ("cot", "cot"),
+        ("sec", "sec"),
+        ("csc", "csc"),
+        ("exp", "exp"),
+        ("log", "log"),
+        ("gcd", "gcd"),
+        ("lcm", "lcm"),
+        ("max", "max"),
+        ("min", "min"),
+        ("det", "det"),
+        ("abs", "abs"),
+        ("mod", "mod"),
+        ("ln", "ln"),
+        ("pi", "pi"),
+        ("oo", "infty"),
+    ];
+    for &(kw, cmd) in KEYWORDS {
+        if s.starts_with(kw) {
+            // Avoid splitting longer pure-alpha words like "odd" on "oo", or "sinister"
+            let after = &s[kw.len()..];
+            let next_alpha = after.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic());
+            // For trig/log/sqrt, `sinx` is common in LaTeX so allow single letter after trig/log,
+            // EXCEPT for `oo` (must not be followed by alpha), `pi` (can be followed by x like `pix` or `pi r`),
+            // `mod`, `max`, `min`, `gcd`, `lcm`, `det`, `abs`, `exp`, `ln`.
+            if kw == "oo" && next_alpha {
+                continue;
+            }
+            if matches!(kw, "mod" | "max" | "min" | "gcd" | "lcm" | "det" | "abs") && next_alpha {
+                continue;
+            }
+            return Some((cmd, kw.len()));
+        }
+    }
+    None
+}
+
+/// Tokenize a LaTeX or plain-math string under strict byte and token budgets.
+pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<Vec<Token>, ParseError> {
+    if input.len() > budget.max_latex_bytes {
+        return Err(ParseError::BudgetExceeded("max_latex_bytes"));
+    }
+
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut tokens = Vec::with_capacity((n / 2).min(budget.max_tokens));
+    let mut i = 0usize;
+    let mut paren_bracket_depth: usize = 0;
+
+    macro_rules! push_tok {
+        ($tok:expr) => {{
+            if tokens.len() >= budget.max_tokens {
+                return Err(ParseError::BudgetExceeded("max_tokens"));
+            }
+            tokens.push($tok);
+        }};
+    }
+
+    while i < n {
+        let b = bytes[i];
+
+        // Skip ASCII whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Backslash commands
+        if b == b'\\' {
+            if i + 1 >= n {
+                i += 1;
+                continue;
+            }
+            let next = bytes[i + 1];
+            match next {
+                b'\\' => {
+                    push_tok!(Token::RowSep);
+                    i += 2;
+                    continue;
+                }
+                b'{' => {
+                    push_tok!(Token::LSetBrace);
+                    i += 2;
+                    continue;
+                }
+                b'}' => {
+                    push_tok!(Token::RSetBrace);
+                    i += 2;
+                    continue;
+                }
+                b'%' => {
+                    push_tok!(Token::Percent);
+                    i += 2;
+                    continue;
+                }
+                b'|' => {
+                    push_tok!(Token::Pipe);
+                    i += 2;
+                    continue;
+                }
+                b',' | b';' | b':' | b'!' | b' ' => {
+                    // Spacing commands
+                    i += 2;
+                    continue;
+                }
+                b'[' => {
+                    push_tok!(Token::LBracket);
+                    i += 2;
+                    continue;
+                }
+                b']' => {
+                    push_tok!(Token::RBracket);
+                    i += 2;
+                    continue;
+                }
+                c if c.is_ascii_alphabetic() => {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < n && bytes[end].is_ascii_alphabetic() {
+                        end += 1;
+                    }
+                    let cmd = &input[start..end];
+                    i = end;
+
+                    // Handle special environments & wrappers
+                    match cmd {
+                        "begin" | "end" => {
+                            let is_begin = cmd == "begin";
+                            while i < n && bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            if i < n && bytes[i] == b'{' {
+                                let name_start = i + 1;
+                                if let Some(rel) = input[name_start..].find('}') {
+                                    let env_name = input[name_start..name_start + rel].trim().to_string();
+                                    i = name_start + rel + 1;
+                                    // For `\begin{array}{cc}`, skip the column spec `{cc}`
+                                    if is_begin && env_name == "array" {
+                                        while i < n && bytes[i].is_ascii_whitespace() {
+                                            i += 1;
+                                        }
+                                        if i < n && bytes[i] == b'{' {
+                                            if let Some(rel2) = input[i + 1..].find('}') {
+                                                i = i + 1 + rel2 + 1;
+                                            }
+                                        }
+                                    }
+                                    if is_begin {
+                                        push_tok!(Token::BeginEnv(env_name));
+                                    } else {
+                                        push_tok!(Token::EndEnv(env_name));
+                                    }
+                                    continue;
+                                }
+                            }
+                            continue;
+                        }
+                        "text" | "mathrm" | "textrm" | "textbf" | "textit" | "textnormal" | "mbox" => {
+                            // Extract balanced `{...}` content
+                            while i < n && bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            if i < n && bytes[i] == b'{' {
+                                if let Some(close) = crate::normalizer::find_matching_brace(bytes, i, n) {
+                                    let inner = input[i + 1..close].trim();
+                                    i = close + 1;
+                                    if !inner.is_empty() {
+                                        // Recognize operator words inside \text{...} like \text{Re}, \text{Im}
+                                        match inner {
+                                            "Re" => push_tok!(Token::Cmd("Re".into())),
+                                            "Im" => push_tok!(Token::Cmd("Im".into())),
+                                            "rank" => push_tok!(Token::Cmd("rank".into())),
+                                            "tr" => push_tok!(Token::Cmd("tr".into())),
+                                            "and" | "or" => push_tok!(Token::Comma),
+                                            "e" => push_tok!(Token::Text("e".into())),
+                                            "i" => push_tok!(Token::Cmd("i".into())),
+                                            _ => {
+                                                // Strip wrapping parens like `\text{(C)}` -> `C`
+                                                let cleaned = if inner.starts_with('(')
+                                                    && inner.ends_with(')')
+                                                    && inner.len() >= 3
+                                                    && inner[1..inner.len() - 1]
+                                                        .chars()
+                                                        .all(|c| c.is_alphanumeric())
+                                                {
+                                                    &inner[1..inner.len() - 1]
+                                                } else {
+                                                    inner
+                                                };
+                                                // If inner is purely a number, wait: `test_all.py` has `\text{13}` vs `13` -> 0 (though that had raw \t).
+                                                // Treating \text{...} as Token::Text preserves symbol identity!
+                                                push_tok!(Token::Text(cleaned.to_string()));
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            continue;
+                        }
+                        "operatorname" => {
+                            while i < n && bytes[i].is_ascii_whitespace() {
+                                i += 1;
+                            }
+                            if i < n && bytes[i] == b'{' {
+                                if let Some(close) = crate::normalizer::find_matching_brace(bytes, i, n) {
+                                    let inner = input[i + 1..close].trim();
+                                    i = close + 1;
+                                    push_tok!(Token::Cmd(inner.to_string()));
+                                    continue;
+                                }
+                            }
+                            continue;
+                        }
+                        "mathbf" | "mathit" | "mathcal" | "mathbb" | "overline" | "bar" | "hat"
+                        | "vec" | "overrightarrow" | "tilde" | "boldsymbol" | "rm" | "bf" | "it" => {
+                            // Pure styling wrappers — unwrap inner content transparently
+                            continue;
+                        }
+                        "left" | "right" | "mleft" | "mright" | "big" | "Big" | "bigg" | "Bigg"
+                        | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl" | "biggr" | "limits"
+                        | "nolimits" | "textstyle" | "scriptstyle" | "displaystyle" | "quad"
+                        | "qquad" | "enspace" | "thinspace" | "hspace" | "phantom" => {
+                            continue;
+                        }
+                        "cdot" | "times" | "ast" => push_tok!(Token::Star),
+                        "div" => push_tok!(Token::Slash),
+                        "pm" => push_tok!(Token::PlusMinus),
+                        "mp" => push_tok!(Token::MinusPlus),
+                        "le" | "leq" | "leqslant" => push_tok!(Token::Le),
+                        "ge" | "geq" | "geqslant" => push_tok!(Token::Ge),
+                        "lt" => push_tok!(Token::Lt),
+                        "gt" => push_tok!(Token::Gt),
+                        "ne" | "neq" => push_tok!(Token::Ne),
+                        "approx" | "simeq" | "sim" => push_tok!(Token::Approx),
+                        "equiv" => push_tok!(Token::Eq),
+                        "in" => push_tok!(Token::In),
+                        "cup" | "bigcup" => push_tok!(Token::Cup),
+                        "cap" | "bigcap" => push_tok!(Token::Cap),
+                        "setminus" => push_tok!(Token::SetMinus),
+                        "emptyset" | "varnothing" => push_tok!(Token::EmptySet),
+                        "to" | "rightarrow" => push_tok!(Token::To),
+                        "circ" => push_tok!(Token::Degree),
+                        "lfloor" => push_tok!(Token::LFloor),
+                        "rfloor" => push_tok!(Token::RFloor),
+                        "lceil" => push_tok!(Token::LCeil),
+                        "rceil" => push_tok!(Token::RCeil),
+                        "lvert" | "rvert" | "vert" | "mid" => push_tok!(Token::Pipe),
+                        "langle" => push_tok!(Token::LAngle),
+                        "rangle" => push_tok!(Token::RAngle),
+                        "lbrace" => push_tok!(Token::LSetBrace),
+                        "rbrace" => push_tok!(Token::RSetBrace),
+                        "lbrack" => push_tok!(Token::LBracket),
+                        "rbrack" => push_tok!(Token::RBracket),
+                        "dfrac" | "tfrac" | "cfrac" => push_tok!(Token::Cmd("frac".into())),
+                        "dbinom" | "tbinom" => push_tok!(Token::Cmd("binom".into())),
+                        "imath" => push_tok!(Token::Cmd("i".into())),
+                        "dots" | "ldots" | "cdots" | "dotsm" => {
+                            // Ignored ellipsis in expressions
+                            continue;
+                        }
+                        _ => {
+                            // Handle glued `\quadx` if somehow missed by normalizer
+                            if let Some(rest) = cmd.strip_prefix("quad") {
+                                if !rest.is_empty() {
+                                    for ch in rest.chars() {
+                                        push_tok!(Token::Ident(ch.to_string()));
+                                    }
+                                    continue;
+                                }
+                            }
+                            push_tok!(Token::Cmd(cmd.to_string()));
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    // Unknown escaped punctuation — skip backslash
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Numbers (including thousands separators `14,916` without spaces, and decimals `10.5` / `.5`)
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            let mut num = String::new();
+            let mut has_dot = false;
+
+            if b == b'.' {
+                has_dot = true;
+                num.push_str("0.");
+                i += 1;
+            }
+
+            while i < n {
+                if bytes[i].is_ascii_digit() {
+                    num.push(bytes[i] as char);
+                    i += 1;
+                } else if !has_dot && bytes[i] == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit() {
+                    has_dot = true;
+                    num.push('.');
+                    i += 1;
+                } else if !has_dot
+                    && paren_bracket_depth == 0
+                    && bytes[i] == b','
+                    && i + 3 < n
+                    && bytes[i + 1].is_ascii_digit()
+                    && bytes[i + 2].is_ascii_digit()
+                    && bytes[i + 3].is_ascii_digit()
+                    && !(i + 4 < n && bytes[i + 4].is_ascii_digit())
+                    && (i - start <= 3 || num.len() >= 4)
+                {
+                    // Thousands separator without space: `14,916` or `11,111,111,100`
+                    // Only treat as thousands if first group has 1..=3 digits (already checked via num/start)
+                    let first_group_ok = if !num.contains('_') {
+                        // Either we just started (1..=3 digits) or already consumed a thousands group
+                        true
+                    } else {
+                        false
+                    };
+                    if first_group_ok {
+                        num.push(bytes[i + 1] as char);
+                        num.push(bytes[i + 2] as char);
+                        num.push(bytes[i + 3] as char);
+                        i += 4;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            // Optional trailing dot like `3.` -> ignore trailing dot (sentence punctuation)
+            push_tok!(Token::Number(num));
+            continue;
+        }
+
+        // ASCII letters
+        if b.is_ascii_alphabetic() {
+            if let Some((kw_cmd, len)) = match_bare_keyword(&input[i..]) {
+                push_tok!(Token::Cmd(kw_cmd.to_string()));
+                i += len;
+                continue;
+            }
+            if plain_mode {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                push_tok!(Token::Ident(input[start..i].to_string()));
+            } else {
+                // LaTeX math mode: each ASCII letter is an individual variable token
+                push_tok!(Token::Ident((b as char).to_string()));
+                i += 1;
+            }
+            continue;
+        }
+
+        // Multi-char ASCII operators & single-char punctuation
+        match b {
+            b'+' => {
+                push_tok!(Token::Plus);
+                i += 1;
+            }
+            b'-' => {
+                if i + 1 < n && bytes[i + 1] == b'>' {
+                    push_tok!(Token::To);
+                    i += 2;
+                } else {
+                    push_tok!(Token::Minus);
+                    i += 1;
+                }
+            }
+            b'*' => {
+                if i + 1 < n && bytes[i + 1] == b'*' {
+                    push_tok!(Token::DoubleStar);
+                    i += 2;
+                } else {
+                    push_tok!(Token::Star);
+                    i += 1;
+                }
+            }
+            b'/' => {
+                push_tok!(Token::Slash);
+                i += 1;
+            }
+            b'^' => {
+                push_tok!(Token::Caret);
+                i += 1;
+            }
+            b'_' => {
+                push_tok!(Token::Underscore);
+                i += 1;
+            }
+            b'!' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    push_tok!(Token::Ne);
+                    i += 2;
+                } else {
+                    push_tok!(Token::Bang);
+                    i += 1;
+                }
+            }
+            b'%' => {
+                push_tok!(Token::Percent);
+                i += 1;
+            }
+            b'(' => {
+                paren_bracket_depth += 1;
+                push_tok!(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
+                push_tok!(Token::RParen);
+                i += 1;
+            }
+            b'[' => {
+                paren_bracket_depth += 1;
+                push_tok!(Token::LBracket);
+                i += 1;
+            }
+            b']' => {
+                paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
+                push_tok!(Token::RBracket);
+                i += 1;
+            }
+            b'{' => {
+                push_tok!(Token::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                push_tok!(Token::RBrace);
+                i += 1;
+            }
+            b'|' => {
+                push_tok!(Token::Pipe);
+                i += 1;
+            }
+            b',' => {
+                push_tok!(Token::Comma);
+                i += 1;
+            }
+            b';' => {
+                push_tok!(Token::Semicolon);
+                i += 1;
+            }
+            b':' => {
+                push_tok!(Token::Colon);
+                i += 1;
+            }
+            b'&' => {
+                push_tok!(Token::ColSep);
+                i += 1;
+            }
+            b'=' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    push_tok!(Token::Eq);
+                    i += 2;
+                } else {
+                    push_tok!(Token::Eq);
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    push_tok!(Token::Le);
+                    i += 2;
+                } else {
+                    push_tok!(Token::Lt);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    push_tok!(Token::Ge);
+                    i += 2;
+                } else {
+                    push_tok!(Token::Gt);
+                    i += 1;
+                }
+            }
+            b'.' => {
+                // Standalone period (sentence punctuation inside math like `$90^\circ.$`) — skip
+                i += 1;
+            }
+            b'~' => {
+                i += 1;
+            }
+            _ => {
+                // Handle UTF-8 math symbols
+                let ch = input[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+                match ch {
+                    '−' | '–' | '—' => push_tok!(Token::Minus),
+                    '×' | '·' => push_tok!(Token::Star),
+                    '÷' => push_tok!(Token::Slash),
+                    '±' => push_tok!(Token::PlusMinus),
+                    '∓' => push_tok!(Token::MinusPlus),
+                    '≤' => push_tok!(Token::Le),
+                    '≥' => push_tok!(Token::Ge),
+                    '≠' => push_tok!(Token::Ne),
+                    '≈' => push_tok!(Token::Approx),
+                    '∞' => push_tok!(Token::Cmd("infty".into())),
+                    'π' => push_tok!(Token::Cmd("pi".into())),
+                    '∪' => push_tok!(Token::Cup),
+                    '∩' => push_tok!(Token::Cap),
+                    '∅' => push_tok!(Token::EmptySet),
+                    '∈' => push_tok!(Token::In),
+                    '°' => push_tok!(Token::Degree),
+                    '√' => push_tok!(Token::Cmd("sqrt".into())),
+                    '⟨' => push_tok!(Token::LAngle),
+                    '⟩' => push_tok!(Token::RAngle),
+                    '⌊' => push_tok!(Token::LFloor),
+                    '⌋' => push_tok!(Token::RFloor),
+                    '⌈' => push_tok!(Token::LCeil),
+                    '⌉' => push_tok!(Token::RCeil),
+                    '²' => {
+                        push_tok!(Token::Caret);
+                        push_tok!(Token::Number("2".into()));
+                    }
+                    '³' => {
+                        push_tok!(Token::Caret);
+                        push_tok!(Token::Number("3".into()));
+                    }
+                    c if c.is_alphabetic() => push_tok!(Token::Ident(c.to_string())),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(tokens)
+}
