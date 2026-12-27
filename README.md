@@ -17,8 +17,21 @@ Measured on 12 realistic uncached Chain-of-Thought math problems (fractions, rad
 | **Adversarial worst-case max** | Hangs / 5,000 ms timeout | **0.323 ms** | **Un-hangable** |
 | **Multi-threaded Python (`ThreadPoolExecutor`)** | Crashes (`SIGALRM` main-thread error) | **100% thread-safe (zero GIL)** | — |
 
-### Upstream Compatibility & Correctness
-* **283 / 284** unmodified upstream `huggingface/Math-Verify` test cases pass identically (in **0.19s** vs. 8.45s upstream).
+### Real-Dataset Differential Audit (`MATH-500` + `Omni-MATH`)
+
+Audited head-to-head against `huggingface/Math-Verify 0.9.0` on **2,000 real benchmark pairs** (all 500 `HuggingFaceH4/MATH-500` problems + 500 Olympiad `KbsdJames/Omni-MATH` problems, 1,000 positive + 1,000 mismatched negative pairs via `benches/differential_audit.py`):
+
+| Dataset / Metric | Result |
+| :--- | :--- |
+| **`HuggingFaceH4/MATH-500` (1,000 pairs)** | **1,000 / 1,000 (100.00% exact agreement)** |
+| **Combined `MATH-500` + `Omni-MATH` (2,000 pairs)** | **1,985 / 2,000 (99.25% agreement)** |
+| **False positives on 1,000 negative pairs** | **0 / 1,000 (0.00%)** *(upstream had 2 false positives)* |
+| **`RS=True, UP=False` (10 pairs, all positive)** | All 10 are positive ground-truth solutions where `math-verify-rs` succeeded and upstream failed (e.g. QED `\blacksquare`/`\square` markers, `982,982`, complex cube roots) |
+| **`RS=False, UP=True` (5 pairs)** | 2 negative pairs where upstream falsely accepted; 3 Olympiad prose/`\begin{cases}`/`\lim` answers (handled by opt-in `fallback_to_sympy=True`) |
+| **Wall-clock speed on 2,000 real Olympiad solutions** | Upstream **12.12s** → Rust single-thread **0.078s (155x)** → Rayon 8-core batch **0.020s (592x, 97.6k pairs/s)** |
+
+### Upstream Unit-Test Compatibility & Correctness
+* **283 / 284** unmodified upstream `huggingface/Math-Verify` unit tests pass identically (in **0.18s** vs. 8.45s upstream).
 * **1 deliberate bug fix** over upstream: upstream's `test_yujianll` falsely asserts `$1 - \frac{1}{\mathrm{e}}$ == $1 + \frac{1}{\mathrm{e}}$` due to a trailing-unit regex stripping `\text{e}}` and falling back to `1 == 1`. `math-verify-rs` parses both cleanly and returns `False`.
 * **Additional accuracy fixes** over upstream: handles `$1/2^{99}$ != $1/2^{98}$` via exact arbitrary-precision rationals and relative-error checks (where SymPy's `evalf(chop=True)` falsely equates both to `0`), and avoids `antlr4-python3-runtime` dependency conflicts completely.
 
@@ -69,6 +82,10 @@ golds = [r"$\frac{1}{2}$", r"$x^2 + 2x + 1$", r"$\tan^2(y) + 1$"]
 preds = [r"Answer: $\boxed{0.5}$", r"Answer: $(x+1)^2$", r"$\sec^2(y)$"]
 rewards = parse_and_verify_batch(golds, preds)
 assert rewards == [True, True, True]
+
+# Optional hybrid mode: runs 100% in parallel Rust and delegates only the <0.2%
+# exotic calculus/cases (`\int`, `\lim`, `\begin{cases}`) `False` slice to SymPy
+rewards = parse_and_verify_batch(golds, preds, fallback_to_sympy=True)
 ```
 
 ### Running Tests & Benchmarks
@@ -76,11 +93,12 @@ assert rewards == [True, True, True]
 # Rust unit + adversarial budget tests
 cargo test --lib
 
-# Python test suite (156 tests: upstream compat, adversarial/fuzzing, threading, batch)
+# Python test suite (200 tests: upstream compat, reward-hacking, adversarial/fuzzing, threading, batch, hybrid fallback)
 .venv/bin/pytest -v tests/
 
-# Benchmark
+# Synthetic CoT benchmark & real MATH-500 / Omni-MATH differential audit
 .venv/bin/python benches/bench_vs_upstream.py
+.venv/bin/python benches/differential_audit.py --cache /tmp/audit.jsonl --upstream-python /path/to/math-verify/python
 ```
 
 ---

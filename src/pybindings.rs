@@ -507,6 +507,52 @@ fn parse_batch(
     Ok(out)
 }
 
+fn expr_has_exotic_symbolic(e: &Expr) -> bool {
+    match e {
+        Expr::Integral { .. } | Expr::Derivative { .. } | Expr::Limit { .. } => true,
+        Expr::Neg(a) | Expr::Percent(a) => expr_has_exotic_symbolic(a),
+        Expr::Add(v)
+        | Expr::Mul(v)
+        | Expr::Tuple(v)
+        | Expr::FiniteSet(v)
+        | Expr::Union(v)
+        | Expr::Intersection(v)
+        | Expr::And(v) => v.iter().any(expr_has_exotic_symbolic),
+        Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) | Expr::SetDiff(a, b) => {
+            expr_has_exotic_symbolic(a) || expr_has_exotic_symbolic(b)
+        }
+        Expr::Relation { lhs, rhs, .. } => {
+            expr_has_exotic_symbolic(lhs) || expr_has_exotic_symbolic(rhs)
+        }
+        Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+            args.iter().any(expr_has_exotic_symbolic)
+        }
+        Expr::Matrix { data, .. } => data.iter().any(expr_has_exotic_symbolic),
+        _ => false,
+    }
+}
+
+/// Fast check whether a parsed `MathExpr` or raw LaTeX string contains exotic symbolic calculus/cases
+/// constructs that may benefit from optional SymPy fallback when Rust returns `False`.
+#[pyfunction]
+fn needs_symbolic_fallback(obj: &Bound<'_, PyAny>) -> bool {
+    if let Ok(expr) = obj.extract::<PyRef<'_, PyMathExpr>>() {
+        return expr_has_exotic_symbolic(&expr.inner);
+    }
+    if let Ok(list) = obj.downcast::<PyList>() {
+        return list.iter().any(|item| needs_symbolic_fallback(&item));
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        return s.contains("\\int")
+            || s.contains("\\lim")
+            || s.contains("\\partial")
+            || s.contains("\\begin{cases}")
+            || s.contains("\\frac{d}{d")
+            || s.contains("\\dfrac{d}{d");
+    }
+    false
+}
+
 pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMathExpr>()?;
     m.add_class::<PyNormalizationConfig>()?;
@@ -517,5 +563,6 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(parse_batch, m)?)?;
     m.add_function(wrap_pyfunction!(parse_and_verify_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(needs_symbolic_fallback, m)?)?;
     Ok(())
 }

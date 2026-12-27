@@ -327,10 +327,9 @@ fn compare_relations(gold: &Expr, pred: &Expr, cfg: &VerifyConfig, d: usize) -> 
         }
     }
 
-    // For two equations `gl = gr` and `pl = pr`, if both are assignments to same lhs or one has same rhs after solve
-    if gop == RelOp::Eq && pop == RelOp::Eq {
-        // Also check `g_diff` proportional to `-p_diff` (covered above since require_positive=false!)
-        // Check univariate relation_to_set equivalence if applicable
+    // For two equations `gl = gr` and `pl = pr`, check univariate relation_to_set equivalence
+    // ONLY when both equations reference the same variable(s) (prevents `n = 4` matching `k = 4` under strict=True!).
+    if gop == RelOp::Eq && pop == RelOp::Eq && gold.free_symbols() == pred.free_symbols() {
         if let (Some(gs), Some(ps)) = (
             relation_to_set(gold, &cfg.budget),
             relation_to_set(pred, &cfg.budget),

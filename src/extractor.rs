@@ -405,10 +405,18 @@ fn group_connected_atoms(pred: &str, atoms: &[RawLatexAtom], only_boxed: bool) -
 }
 
 /// Determine anchor priorities for a candidate span `[start, end]` in `pred`.
-fn anchor_priorities_for_span(pred: &str, start: usize, end: usize) -> Vec<(i32, usize, usize)> {
+/// Respects non-greedy anchor semantics: an anchor only binds to the FIRST span after it
+/// (so `Answer: $98$. There are $4\cdot 97$` binds `Answer:` to `$98$`, NOT to `$4\cdot 97$`).
+fn anchor_priorities_for_span(
+    pred: &str,
+    start: usize,
+    end: usize,
+    prev_span_end: Option<usize>,
+) -> Vec<(i32, usize, usize)> {
     let mut out = Vec::new();
-    // Look back at most 160 bytes (respecting UTF-8 boundaries)
-    let lookback_start = floor_char_boundary(pred, start.saturating_sub(160));
+    // Look back at most 160 bytes, and never reach past the previous span's start/end for non-greedy anchors!
+    let min_boundary = prev_span_end.unwrap_or(0);
+    let lookback_start = floor_char_boundary(pred, start.saturating_sub(160).max(min_boundary));
     let prefix = &pred[lookback_start..start];
     let suffix = &pred[end..];
 
@@ -447,8 +455,9 @@ fn collect_latex_candidates(pred: &str, cfg: &LatexExtractionConfig, out: &mut V
     let atoms = scan_latex_atoms(pred, true);
     let groups = group_connected_atoms(pred, &atoms, false);
 
+    let mut prev_end: Option<usize> = None;
     for (start, end, chain) in groups {
-        for (prio, astart, aend) in anchor_priorities_for_span(pred, start, end) {
+        for (prio, astart, aend) in anchor_priorities_for_span(pred, start, end, prev_end) {
             out.push(CandidateMatch {
                 start: astart,
                 end: aend,
@@ -470,6 +479,7 @@ fn collect_latex_candidates(pred: &str, cfg: &LatexExtractionConfig, out: &mut V
                 },
             });
         }
+        prev_end = Some(end);
     }
 
     if cfg.boxed_match_priority >= 0 {
@@ -503,6 +513,7 @@ fn collect_latex_candidates(pred: &str, cfg: &LatexExtractionConfig, out: &mut V
 
 fn collect_expr_candidates(pred: &str, cfg: &ExprExtractionConfig, out: &mut Vec<CandidateMatch>) {
     // Scan plain numbers & expressions
+    let mut prev_end: Option<usize> = None;
     for caps in EXPR_OR_NUM_RE.captures_iter(pred) {
         let m = caps.get(0).unwrap();
         let start = m.start();
@@ -532,7 +543,7 @@ fn collect_expr_candidates(pred: &str, cfg: &ExprExtractionConfig, out: &mut Vec
             is_percent,
         };
 
-        for (prio, astart, aend) in anchor_priorities_for_span(pred, start, end) {
+        for (prio, astart, aend) in anchor_priorities_for_span(pred, start, end, prev_end) {
             if (prio == 100 || prio == 200) && followed_by_eq {
                 continue;
             }
@@ -551,6 +562,7 @@ fn collect_expr_candidates(pred: &str, cfg: &ExprExtractionConfig, out: &mut Vec
                 kind,
             });
         }
+        prev_end = Some(end);
     }
 }
 

@@ -347,10 +347,31 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some(tok) if can_start_implicit_mul(tok) => {
-                    // Do not implicitly multiply a bare symbol by `(...)` — that's handled as function call
-                    // in parse_primary if applicable; here `parse_pow` handles juxtaposed terms like `2x`, `3\sqrt{2}`, `(a)(b)`.
+                    // Check mixed-number juxtaposition: `15\frac{39}{40}` -> `15 + 39/40`,
+                    // `-15\frac{39}{40}` -> `-(15 + 39/40)` (matching latex2sympy2_extended).
+                    let next_is_frac = matches!(tok, Token::Cmd(c) if c == "frac");
                     let right = self.parse_pow()?;
                     self.bump_node()?;
+                    if next_is_frac && is_positive_int_fraction(&right) {
+                        match &left {
+                            Expr::Int(n) if n > &BigInt::from(0) => {
+                                left = push_add(left, right);
+                                continue;
+                            }
+                            Expr::Neg(inner) => {
+                                if let Expr::Int(n) = &**inner {
+                                    if n > &BigInt::from(0) {
+                                        left = Expr::Neg(Box::new(push_add(
+                                            Expr::Int(n.clone()),
+                                            right,
+                                        )));
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     left = push_mul(left, right);
                 }
                 _ => break,
@@ -1299,10 +1320,21 @@ fn can_start_implicit_mul(tok: &Token) -> bool {
             | Token::Text(_)
             | Token::Cmd(_)
             | Token::LParen
+            | Token::LBrace
             | Token::LFloor
             | Token::LCeil
             | Token::BeginEnv(_)
     )
+}
+
+fn is_positive_int_fraction(e: &Expr) -> bool {
+    match e {
+        Expr::Div(num, den) => {
+            matches!(&**num, Expr::Int(a) if a > &BigInt::from(0))
+                && matches!(&**den, Expr::Int(b) if b > &BigInt::from(0))
+        }
+        _ => false,
+    }
 }
 
 fn is_likely_function_name(name: &str) -> bool {

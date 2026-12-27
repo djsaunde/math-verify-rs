@@ -126,3 +126,42 @@ def test_batch_parity_with_single():
 
     parsed_batch = parse_batch(preds, extraction_config=cfg)
     assert len(parsed_batch) == len(preds)
+
+
+def test_hybrid_symbolic_fallback_hooks():
+    from math_verify_rs import needs_symbolic_fallback
+
+    # Normal algebra/fractions should NEVER trigger symbolic fallback
+    assert not needs_symbolic_fallback(parse(r"$\frac{1}{2}$"))
+    assert not needs_symbolic_fallback(parse(r"$x^2 + 2x + 1$"))
+    assert not needs_symbolic_fallback(r"$\boxed{42}$")
+
+    # Exotic calculus/cases constructs ARE flagged for optional fallback
+    lim_expr = parse(r"$\lim_{n \to \infty} c_n = 4\pi$")
+    assert needs_symbolic_fallback(lim_expr)
+    assert needs_symbolic_fallback(r"$\int_0^1 x^2 dx$")
+    assert needs_symbolic_fallback(r"\begin{cases} 1 \\ 2 \end{cases}")
+
+    called = []
+
+    def mock_fallback(g, p):
+        called.append((g, p))
+        return True
+
+    # Non-exotic False case must NOT call fallback_fn
+    assert not verify(parse("$1$"), parse("$2$"), fallback_to_sympy=True, fallback_fn=mock_fallback)
+    assert called == []
+
+    # Exotic False case DOES invoke fallback_fn when fallback_to_sympy=True
+    assert verify(lim_expr, parse(r"$4\pi$"), fallback_to_sympy=True, fallback_fn=mock_fallback)
+    assert len(called) == 1
+
+    # Batch mode only invokes fallback_fn on the exotic False slice
+    called.clear()
+    golds = [r"$1$", r"$1$", r"$\int_0^1 x dx$"]
+    preds = [r"$1$", r"$2$", r"$0.5$"]
+    res = parse_and_verify_batch(golds, preds, fallback_to_sympy=True, fallback_fn=mock_fallback)
+    assert res == [True, False, True]
+    assert len(called) == 1
+    assert called[0][0] == r"$\int_0^1 x dx$"
+
