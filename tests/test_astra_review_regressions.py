@@ -633,6 +633,12 @@ def test_astra_round6_regressions():
     assert V(r"\max(1000, x)", r"\max(1000, \max(x, 810 + x/5))") is False
     assert V(r"\max(300, x)", r"\max(300, \tanh(x))") is False
 
+    # Round-11 diff regressions: positive overflow tracking & smallest-3-plus-max scale retention
+    assert V(r"\exp(\sin(x)) + \sqrt{50 - x^2/8}^2", r"\exp(\sin(x)) + 50 - x^2/8") is False
+    poly_p = r"(x^2/8 - 50)(x^2/4 - 6400)(x^2 + 800)(x^2 + 1600)(x^2 + 3200)"
+    assert V(rf"\sqrt{{{poly_p}}}^2", poly_p) is False
+
+
 
 
 

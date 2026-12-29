@@ -1853,30 +1853,29 @@ fn probe_symbolic_equivalence(
     // while `\overline{x} == x` is still rejected over C!
     let force_complex = contains_complex_only_op(gold) || contains_complex_only_op(pred);
 
-    // Phase A: 12 independent real probes + targeted probes for max threshold scale & distinct smaller scales!
+    // Phase A: 12 independent real probes + 3 smallest distinct threshold scales + unconditional max scale!
     if !force_complex {
         let mut valid_real = 0usize;
         let mut domain_mismatch = 0usize;
         let base_samples = if !int_bound_vars.is_empty() { 8 } else { 12 };
-        let has_overflowable_exp_hyp =
-            contains_overflowable_exp_hyp(gold, 0) || contains_overflowable_exp_hyp(pred, 0);
         let mut max_threshold_scale = 0.0_f64;
         let mut raw_scales = Vec::new();
         collect_ast_threshold_scales(gold, false, 0, &mut max_threshold_scale, &mut raw_scales);
         collect_ast_threshold_scales(pred, false, 0, &mut max_threshold_scale, &mut raw_scales);
-        // Unconditionally retain `max_threshold_scale`, then add up to 3 distinct smaller scales (descending).
-        raw_scales.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        // Keep up to 3 smallest sufficiently separated scales PLUS the unconditional max scale
+        // so both `[50, 800, 1600, 3200, 6400]` (needs 50 & 6400) and `[810, 1000]` (needs 1000) are covered!
+        raw_scales.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut distinct_scales: Vec<f64> = Vec::new();
-        if max_threshold_scale >= 12.0 {
-            distinct_scales.push(max_threshold_scale);
-        }
         for sc in raw_scales {
-            if sc >= 12.0 && distinct_scales.iter().all(|&kept| (sc - kept).abs() > kept.min(sc) * 0.25) {
+            if sc >= 12.0 && distinct_scales.last().is_none_or(|&prev| sc > prev * 1.25) {
                 distinct_scales.push(sc);
-                if distinct_scales.len() >= 4 {
+                if distinct_scales.len() >= 3 {
                     break;
                 }
             }
+        }
+        if max_threshold_scale >= 12.0 && !distinct_scales.contains(&max_threshold_scale) {
+            distinct_scales.push(max_threshold_scale);
         }
         let total_samples = base_samples + distinct_scales.len() * 2;
         const INT_BOUND_SCHEDULE: [f64; 8] = [1.0, 2.0, 3.0, 5.0, 7.0, 11.0, 15.0, 21.0];
@@ -1902,10 +1901,10 @@ fn probe_symbolic_equivalence(
                 };
                 env.insert(vname.clone(), val);
             }
-            match (
-                eval_real_budgeted(gold, &env, 0, cfg.budget.max_depth, eb),
-                eval_real_budgeted(pred, &env, 0, cfg.budget.max_depth, eb),
-            ) {
+            eb.overflowed = false;
+            let ga_res = eval_real_budgeted(gold, &env, 0, cfg.budget.max_depth, eb);
+            let pb_res = eval_real_budgeted(pred, &env, 0, cfg.budget.max_depth, eb);
+            match (ga_res, pb_res) {
                 (Some(ga), Some(pb)) => {
                     if !approx_real_eq(ga, pb, 9) {
                         return false;
@@ -1913,10 +1912,9 @@ fn probe_symbolic_equivalence(
                     valid_real += 1;
                 }
                 (Some(_), None) | (None, Some(_)) => {
-                    // On extra large-scale probes (`|x| > 16`), skip floating-point overflow from
-                    // `exp`/`sinh`/`cosh` (e.g. `sqrt(1000+x^2) + sinh(x)/cosh(x)` vs `tanh(x)`),
-                    // while still treating real-domain mismatches as rejections!
-                    if s_idx >= base_samples && has_overflowable_exp_hyp {
+                    // On extra large-scale probes, skip ONLY when `f64` positively overflowed
+                    // (`eb.overflowed == true`), never suppressing real-domain mismatches (`sqrt(<0)`)!
+                    if s_idx >= base_samples && eb.overflowed {
                         continue;
                     }
                     domain_mismatch += 1;
@@ -1986,41 +1984,6 @@ fn probe_symbolic_equivalence(
         }
     }
     valid_complex >= 4 && complex_mismatch == 0
-}
-
-/// True if `expr` contains an exponential or hyperbolic op that can overflow f64 at large `|x|`
-/// (excludes bounded `Tanh` so `max(300, x)` vs `max(300, tanh(x))` is never weakened!).
-fn contains_overflowable_exp_hyp(expr: &Expr, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let d = depth + 1;
-    match expr {
-        Expr::Func {
-            kind:
-                FuncKind::Exp
-                | FuncKind::Sinh
-                | FuncKind::Cosh
-                | FuncKind::Coth
-                | FuncKind::Sech
-                | FuncKind::Csch,
-            ..
-        } => true,
-        Expr::Neg(a) | Expr::Percent(a) => contains_overflowable_exp_hyp(a, d),
-        Expr::Add(v) | Expr::Mul(v) => v.iter().any(|x| contains_overflowable_exp_hyp(x, d)),
-        Expr::Div(a, b) | Expr::Pow(a, b) => {
-            contains_overflowable_exp_hyp(a, d) || contains_overflowable_exp_hyp(b, d)
-        }
-        Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
-            args.iter().any(|x| contains_overflowable_exp_hyp(x, d))
-        }
-        Expr::Piecewise(branches) => branches.iter().any(|(v, c)| {
-            contains_overflowable_exp_hyp(v, d)
-                || c.as_ref()
-                    .is_some_and(|x| contains_overflowable_exp_hyp(x, d))
-        }),
-        _ => false,
-    }
 }
 
 /// Collect the unconditional maximum threshold scale AND distinct threshold constants inside

@@ -139,6 +139,8 @@ pub struct EvalBudget {
     pub deadline: Option<std::time::Instant>,
     pub timed_out: bool,
     pub exhausted: bool,
+    /// Set positively when finite-input `f64` arithmetic overflows to `±inf` (distinct from domain errors!).
+    pub overflowed: bool,
 }
 
 impl EvalBudget {
@@ -149,6 +151,7 @@ impl EvalBudget {
             deadline,
             timed_out: already_expired,
             exhausted: already_expired,
+            overflowed: false,
         }
     }
 
@@ -158,6 +161,7 @@ impl EvalBudget {
             deadline: None,
             timed_out: false,
             exhausted: false,
+            overflowed: false,
         }
     }
 

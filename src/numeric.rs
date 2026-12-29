@@ -352,6 +352,9 @@ pub fn eval_real_budgeted(
                 sum += x;
             }
             if sum.is_nan() || (!had_inf && !sum.is_finite()) {
+                if !had_inf && sum.is_infinite() {
+                    budget.overflowed = true;
+                }
                 None
             } else {
                 Some(sum)
@@ -380,11 +383,15 @@ pub fn eval_real_budgeted(
             if has_exp {
                 let ev = exp_sum.exp();
                 if ev.is_infinite() && !exp_sum.is_infinite() {
+                    budget.overflowed = true;
                     return None;
                 }
                 prod *= ev;
             }
             if prod.is_nan() || (!had_inf && !prod.is_finite()) {
+                if !had_inf && prod.is_infinite() {
+                    budget.overflowed = true;
+                }
                 None
             } else {
                 Some(prod)
@@ -398,6 +405,9 @@ pub fn eval_real_budgeted(
             } else {
                 let r = va / vb;
                 if r.is_nan() || (!va.is_infinite() && !vb.is_infinite() && !r.is_finite()) {
+                    if !va.is_infinite() && !vb.is_infinite() && r.is_infinite() {
+                        budget.overflowed = true;
+                    }
                     None
                 } else {
                     Some(r)
@@ -407,7 +417,13 @@ pub fn eval_real_budgeted(
         Expr::Pow(a, b) => {
             let va = eval_real_budgeted(a, env, d, max_depth, budget)?;
             let vb = eval_real_budgeted(b, env, d, max_depth, budget)?;
-            safe_pow_f64(va, vb)
+            let res = safe_pow_f64(va, vb);
+            if res.is_none() && va.is_finite() && vb.is_finite() && va.abs() > 1.0 && vb > 0.0 {
+                if va.abs().powf(vb).is_infinite() {
+                    budget.overflowed = true;
+                }
+            }
+            res
         }
         Expr::Func { kind, args } => eval_func_real(*kind, args, env, d, max_depth, budget),
         Expr::Sum {
@@ -590,7 +606,14 @@ fn eval_func_real(
         _ => return None,
     };
     // Reject floating-point overflow to +/-inf as inconclusive rather than mathematical infinity (P2-05)
-    if r.is_finite() { Some(r) } else { None }
+    if r.is_finite() {
+        Some(r)
+    } else {
+        if r.is_infinite() {
+            budget.overflowed = true;
+        }
+        None
+    }
 }
 
 pub fn eval_complex(
