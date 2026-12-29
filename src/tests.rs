@@ -564,4 +564,64 @@ fn test_astra_round6_regressions() {
     assert!(!expr_eq(&Expr::Union(vec![iv_10.clone(), Expr::FiniteSet(vec![f0])]), &iv_10, &vcfg, 0));
     let max_depth_cfg = BudgetConfig { max_depth: usize::MAX, ..bcfg };
     assert_eq!(eval_exact_rational(&Expr::int(1), &max_depth_cfg, usize::MAX), None);
+
+    // Round-7 diff regressions (P1 #1..#7 + P2s):
+    // 1. Iterative structural_id: deep nested `UndefinedFunc` args must NOT collide at depth > 64
+    let deep_suffix = "/2*3".repeat(33);
+    let fa = parse_latex_expr(&format!("f(x{})=0", deep_suffix), &bcfg).unwrap();
+    let fb = parse_latex_expr(&format!("f(x^2{})=0", deep_suffix), &bcfg).unwrap();
+    assert!(!expr_eq(&fa, &fb, &vcfg, 0));
+
+    // 2. Degree marker enforces max_depth and all 4 generated AST nodes
+    let deg_spam = format!(r"\sin(1{})", "°".repeat(500));
+    assert!(parse_latex_expr(&deg_spam, &bcfg).is_err());
+    let tight_nodes = BudgetConfig { max_ast_nodes: 4, ..bcfg };
+    assert!(parse_latex_expr(r"\sin(30°)", &tight_nodes).is_err());
+
+    // 3. Exact Euclidean Mod matches real rem_euclid (`5 mod -3 == 2`)
+    let mod_expr = Expr::Func { kind: FuncKind::Mod, args: vec![Expr::int(5), Expr::int(-3)] };
+    assert_eq!(eval_exact_rational(&mod_expr, &bcfg, 0), Some(num_rational::BigRational::from_integer(2.into())));
+    assert!(expr_eq(&mod_expr, &Expr::int(2), &vcfg, 0));
+    assert!(!expr_eq(&mod_expr, &Expr::int(-1), &vcfg, 0));
+
+    // 4. Empty vs nonempty near-coincident intervals (`[π + 1/10^12, π)` vs `[π, π + 1/10^12)`)
+    let pi_plus_eps = Expr::Add(vec![
+        Expr::Const(MathConst::Pi),
+        Expr::Div(Box::new(Expr::int(1)), Box::new(Expr::Pow(Box::new(Expr::int(10)), Box::new(Expr::int(12))))),
+    ]);
+    let iv_empty = Expr::Interval {
+        start: Box::new(pi_plus_eps.clone()),
+        end: Box::new(Expr::Const(MathConst::Pi)),
+        left_open: false,
+        right_open: true,
+    };
+    let iv_nonempty = Expr::Interval {
+        start: Box::new(Expr::Const(MathConst::Pi)),
+        end: Box::new(pi_plus_eps),
+        left_open: false,
+        right_open: true,
+    };
+    assert!(!expr_eq(&iv_empty, &iv_nonempty, &vcfg, 0));
+    assert!(expr_eq(&iv_empty, &Expr::EmptySet, &vcfg, 0));
+
+    // 5. AST-guided scale ignores outer additive constant (`1000 + tanh(x)` == `1000 + sinh(x)/cosh(x)`)
+    let lhs_tanh = parse_latex_expr(r"1000 + \tanh(x)", &bcfg).unwrap();
+    let rhs_tanh = parse_latex_expr(r"1000 + \frac{\sinh(x)}{\cosh(x)}", &bcfg).unwrap();
+    assert!(expr_eq(&lhs_tanh, &rhs_tanh, &vcfg, 0));
+
+    // 6. P2s: unary `abs(1,200)`, `x^2_{n+1} == x_{n+1}^2`, O(n) `\bar{` * 2000, aligned node charge
+    assert_eq!(
+        simplify_basic(parse_plain_expr("abs(1,200)", &bcfg).unwrap(), &bcfg),
+        Expr::int(1200)
+    );
+    assert_eq!(
+        parse_latex_expr("x^{2}_{n+1}", &bcfg).unwrap(),
+        parse_latex_expr("x_{n+1}^{2}", &bcfg).unwrap()
+    );
+    let t_bar = std::time::Instant::now();
+    let bar_spam = format!("{}x{}", r"\bar{".repeat(1500), "}".repeat(1500));
+    let _ = crate::lexer::tokenize(&bar_spam, &bcfg, false);
+    assert!(t_bar.elapsed().as_millis() < 200);
+    let tight_align = BudgetConfig { max_ast_nodes: 6, ..bcfg };
+    assert!(parse_latex_expr(r"\begin{aligned}x=1\\y=2\end{aligned}", &tight_align).is_err());
 }

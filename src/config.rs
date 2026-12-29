@@ -138,6 +138,7 @@ pub struct EvalBudget {
     pub steps_left: usize,
     pub deadline: Option<std::time::Instant>,
     pub timed_out: bool,
+    pub exhausted: bool,
 }
 
 impl EvalBudget {
@@ -147,6 +148,7 @@ impl EvalBudget {
             steps_left: if already_expired { 0 } else { budget.max_eval_steps },
             deadline,
             timed_out: already_expired,
+            exhausted: already_expired,
         }
     }
 
@@ -155,6 +157,7 @@ impl EvalBudget {
             steps_left: max_steps,
             deadline: None,
             timed_out: false,
+            exhausted: false,
         }
     }
 
@@ -162,6 +165,7 @@ impl EvalBudget {
     #[inline]
     pub fn tick(&mut self) -> bool {
         if self.steps_left == 0 {
+            self.exhausted = true;
             return false;
         }
         self.steps_left -= 1;
@@ -169,12 +173,18 @@ impl EvalBudget {
             if let Some(dl) = self.deadline {
                 if std::time::Instant::now() >= dl {
                     self.timed_out = true;
+                    self.exhausted = true;
                     self.steps_left = 0;
                     return false;
                 }
             }
         }
         true
+    }
+
+    #[inline]
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted || self.timed_out
     }
 
     #[inline]

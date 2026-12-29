@@ -41,8 +41,11 @@ impl<'a> Parser<'a> {
 
     fn apply_degree_marker(&mut self, base: Expr) -> Result<Expr, ParseError> {
         if self.in_trig_arg {
-            self.bump_node()?;
-            self.bump_node()?;
+            // Charge all 4 constructed nodes (`Mul`, `Div`, `Pi`, `Int(180)`) against `max_ast_nodes`!
+            self.nodes = self.nodes.saturating_add(4);
+            if self.nodes > self.budget.max_ast_nodes {
+                return Err(ParseError::BudgetExceeded("max_ast_nodes"));
+            }
             Ok(Expr::Mul(vec![
                 base,
                 Expr::Div(
@@ -52,6 +55,30 @@ impl<'a> Parser<'a> {
             ]))
         } else {
             Ok(base)
+        }
+    }
+
+    fn build_subscript_expr(&mut self, name: String, sub_expr: Expr) -> Result<Expr, ParseError> {
+        self.bump_node()?;
+        match &sub_expr {
+            Expr::Int(_) | Expr::Symbol(_) => {
+                let full_name = format!("{}_{}", name, sub_expr);
+                Ok(Expr::Symbol(full_name))
+            }
+            Expr::Mul(factors) if factors.iter().all(|f| matches!(f, Expr::Symbol(_))) => {
+                let joined: String = factors
+                    .iter()
+                    .filter_map(|f| match f {
+                        Expr::Symbol(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Expr::Symbol(format!("{}_{}", name, joined)))
+            }
+            _ => Ok(Expr::UndefinedFunc {
+                name: format!("__sub_{}", name),
+                args: vec![sub_expr],
+            }),
         }
     }
 
@@ -264,7 +291,10 @@ impl<'a> Parser<'a> {
         for idx in 0..ops.len() {
             self.bump_node()?;
             if idx > 0 {
-                let extra = expr_ast_nodes(&terms[idx]);
+                let remaining = self.budget.max_ast_nodes.saturating_sub(self.nodes);
+                let Some(extra) = expr_ast_nodes(&terms[idx], remaining) else {
+                    return Err(ParseError::BudgetExceeded("max_ast_nodes"));
+                };
                 self.nodes = self.nodes.saturating_add(extra);
                 if self.nodes > self.budget.max_ast_nodes {
                     return Err(ParseError::BudgetExceeded("max_ast_nodes"));
@@ -518,13 +548,13 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_unary()?
             };
-            // Handle superscript-before-subscript `x^2_1` -> `(x_1)^2`
+            // Handle superscript-before-subscript `x^2_1` -> `(x_1)^2` and `x^2_{n+1}` -> `(x_{n+1})^2`
             if is_caret && matches!(self.peek(), Some(Token::Underscore)) {
                 if let Expr::Symbol(ref sym) = base {
                     let sym_owned = sym.clone();
                     self.next();
                     let sub = self.parse_script_arg()?;
-                    base = Expr::Symbol(format!("{}_{}", sym_owned, sub));
+                    base = self.build_subscript_expr(sym_owned, sub)?;
                 }
             }
             self.bump_node()?;
@@ -563,6 +593,13 @@ impl<'a> Parser<'a> {
                     base = Expr::Percent(Box::new(base));
                 }
                 Some(Token::Degree) => {
+                    if self.in_trig_arg {
+                        post_chain += 1;
+                        if self.depth + post_chain > self.budget.max_depth {
+                            self.leave();
+                            return Err(ParseError::BudgetExceeded("max_depth"));
+                        }
+                    }
                     base = self.apply_degree_marker(base)?;
                 }
                 _ => {}
@@ -601,6 +638,12 @@ impl<'a> Parser<'a> {
                     expr = Expr::Percent(Box::new(expr));
                 }
                 Some(Token::Degree) => {
+                    if self.in_trig_arg {
+                        chain_depth += 1;
+                        if self.depth + chain_depth > self.budget.max_depth {
+                            return Err(ParseError::BudgetExceeded("max_depth"));
+                        }
+                    }
                     self.next();
                     expr = self.apply_degree_marker(expr)?;
                 }
@@ -1664,6 +1707,7 @@ impl<'a> Parser<'a> {
                 && items.len() >= 2
                 && items.iter().all(|e| matches!(e, Expr::Relation { .. }))
             {
+                self.bump_node()?;
                 return Ok(Expr::And(items));
             }
             return Ok(items.pop().unwrap());
@@ -2012,17 +2056,20 @@ fn invert_trig_func(kind: FuncKind) -> Option<FuncKind> {
     }
 }
 
-fn expr_ast_nodes(expr: &Expr) -> usize {
-    fn walk(e: &Expr, depth: usize, acc: &mut usize) {
-        if depth > 64 || *acc > 10_000 {
-            return;
+/// Iteratively count AST nodes up to `limit`; returns `None` if count exceeds `limit` (fail-closed!).
+fn expr_ast_nodes(expr: &Expr, limit: usize) -> Option<usize> {
+    let mut stack: Vec<&Expr> = vec![expr];
+    let mut acc = 0usize;
+    while let Some(e) = stack.pop() {
+        acc += 1;
+        if acc > limit {
+            return None;
         }
-        *acc += 1;
         match e {
-            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => walk(a, depth + 1, acc),
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => stack.push(a),
             Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) | Expr::SetDiff(a, b) => {
-                walk(a, depth + 1, acc);
-                walk(b, depth + 1, acc);
+                stack.push(a);
+                stack.push(b);
             }
             Expr::Add(v)
             | Expr::Mul(v)
@@ -2032,60 +2079,65 @@ fn expr_ast_nodes(expr: &Expr) -> usize {
             | Expr::Intersection(v)
             | Expr::And(v) => {
                 for x in v {
-                    walk(x, depth + 1, acc);
+                    stack.push(x);
                 }
             }
             Expr::Interval { start, end, .. } => {
-                walk(start, depth + 1, acc);
-                walk(end, depth + 1, acc);
+                stack.push(start);
+                stack.push(end);
             }
             Expr::Relation { lhs, rhs, .. } => {
-                walk(lhs, depth + 1, acc);
-                walk(rhs, depth + 1, acc);
+                stack.push(lhs);
+                stack.push(rhs);
             }
             Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
                 for a in args {
-                    walk(a, depth + 1, acc);
+                    stack.push(a);
                 }
             }
             Expr::Matrix { data, .. } => {
                 for x in data {
-                    walk(x, depth + 1, acc);
+                    stack.push(x);
                 }
             }
             Expr::Piecewise(branches) => {
                 for (v, c) in branches {
-                    walk(v, depth + 1, acc);
+                    stack.push(v);
                     if let Some(cond) = c {
-                        walk(cond, depth + 1, acc);
+                        stack.push(cond);
                     }
                 }
             }
-            Expr::Sum { lower, upper, body, .. } | Expr::Prod { lower, upper, body, .. } => {
-                walk(lower, depth + 1, acc);
-                walk(upper, depth + 1, acc);
-                walk(body, depth + 1, acc);
+            Expr::Sum {
+                lower, upper, body, ..
             }
-            Expr::Derivative { body, .. } => walk(body, depth + 1, acc),
-            Expr::Integral { lower, upper, body, .. } => {
+            | Expr::Prod {
+                lower, upper, body, ..
+            } => {
+                stack.push(lower);
+                stack.push(upper);
+                stack.push(body);
+            }
+            Expr::Derivative { body, .. } => stack.push(body),
+            Expr::Integral {
+                lower, upper, body, ..
+            } => {
                 if let Some(l) = lower {
-                    walk(l, depth + 1, acc);
+                    stack.push(l);
                 }
                 if let Some(u) = upper {
-                    walk(u, depth + 1, acc);
+                    stack.push(u);
                 }
-                walk(body, depth + 1, acc);
+                stack.push(body);
             }
             Expr::Limit { point, body, .. } => {
-                walk(point, depth + 1, acc);
-                walk(body, depth + 1, acc);
+                stack.push(point);
+                stack.push(body);
             }
             _ => {}
         }
     }
-    let mut acc = 0;
-    walk(expr, 0, &mut acc);
-    acc
+    Some(acc)
 }
 
 fn parse_number_literal(s: &str, budget: &BudgetConfig) -> Result<Expr, ParseError> {

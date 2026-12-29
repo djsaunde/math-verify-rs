@@ -151,8 +151,9 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
     // never merges function arguments into thousands-separated numbers!
     let mut paren_is_func_stack: Vec<bool> = Vec::new();
     let mut func_arg_depth: usize = 0;
-    // Lazy O(n) brace-matching table so repeated unclosed `\text{` / `\phantom{` never scan quadratically
+    // Lazy O(n) brace-matching table + standalone-'i' prefix sums so repeated wrappers stay strictly O(n)
     let mut brace_table: Option<Vec<usize>> = None;
+    let mut standalone_i_prefix: Option<Vec<u32>> = None;
     let find_brace = |open: usize, brace_table: &mut Option<Vec<usize>>| -> Option<usize> {
         if n <= 64 {
             return crate::normalizer::find_matching_brace(bytes, open, n);
@@ -375,22 +376,37 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                             }
                             let is_complex_conj = if probe < n && bytes[probe] == b'{' {
                                 if let Some(close) = find_brace(probe, &mut brace_table) {
-                                    let inner = input[probe + 1..close].trim();
-                                    let b_in = inner.as_bytes();
-                                    let mut has_standalone_i = false;
-                                    for (idx, &ch) in b_in.iter().enumerate() {
-                                        if ch == b'i' {
-                                            let prev_alpha =
-                                                idx > 0 && b_in[idx - 1].is_ascii_alphabetic();
-                                            let next_alpha = idx + 1 < b_in.len()
-                                                && b_in[idx + 1].is_ascii_alphabetic();
-                                            if !prev_alpha && !next_alpha {
-                                                has_standalone_i = true;
-                                                break;
+                                    if n <= 64 {
+                                        let b_in = &bytes[probe + 1..close];
+                                        let mut has_standalone_i = false;
+                                        for (idx, &ch) in b_in.iter().enumerate() {
+                                            if ch == b'i' {
+                                                let prev_alpha =
+                                                    idx > 0 && b_in[idx - 1].is_ascii_alphabetic();
+                                                let next_alpha = idx + 1 < b_in.len()
+                                                    && b_in[idx + 1].is_ascii_alphabetic();
+                                                if !prev_alpha && !next_alpha {
+                                                    has_standalone_i = true;
+                                                    break;
+                                                }
                                             }
                                         }
+                                        has_standalone_i
+                                    } else {
+                                        let pref = standalone_i_prefix.get_or_insert_with(|| {
+                                            let mut p = vec![0u32; n + 1];
+                                            for idx in 0..n {
+                                                let hit = bytes[idx] == b'i'
+                                                    && !(idx > 0
+                                                        && bytes[idx - 1].is_ascii_alphabetic())
+                                                    && !(idx + 1 < n
+                                                        && bytes[idx + 1].is_ascii_alphabetic());
+                                                p[idx + 1] = p[idx] + u32::from(hit);
+                                            }
+                                            p
+                                        });
+                                        pref[close] > pref[probe + 1]
                                     }
-                                    has_standalone_i
                                 } else {
                                     false
                                 }
@@ -654,10 +670,15 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                 i += 1;
             }
             b'(' => {
-                let is_func_call = matches!(
-                    tokens.last(),
-                    Some(Token::Cmd(_) | Token::Ident(_))
-                );
+                // Only disable thousands merging inside multi-argument function calls (`max(1,200)`, `f(1,200)`),
+                // preserving thousands grouping in unary functions like `abs(1,200)`!
+                let is_func_call = match tokens.last() {
+                    Some(Token::Cmd(c)) => {
+                        matches!(c.as_str(), "max" | "min" | "gcd" | "lcm" | "binom" | "log")
+                    }
+                    Some(Token::Ident(_)) => true,
+                    _ => false,
+                };
                 paren_is_func_stack.push(is_func_call);
                 if is_func_call {
                     func_arg_depth += 1;

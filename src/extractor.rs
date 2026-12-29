@@ -499,6 +499,8 @@ fn scan_raw_boxed<'a>(pred: &'a str) -> Option<RawLatexAtom<'a>> {
     }
     let mut first_start: Option<usize> = None;
     let mut last_balanced_end: Option<usize> = None;
+    let mut inner_first_start: Option<usize> = None;
+    let mut inner_last_end: Option<usize> = None;
     let mut stack: Vec<Option<usize>> = Vec::new();
     let mut enclosing_boxed_depth: usize = 0;
     let mut i = 0;
@@ -532,6 +534,11 @@ fn scan_raw_boxed<'a>(pred: &'a str) -> Option<RawLatexAtom<'a>> {
                                 first_start = Some(cmd_start);
                             }
                             last_balanced_end = Some(i + 1);
+                        } else {
+                            if inner_first_start.is_none() {
+                                inner_first_start = Some(cmd_start);
+                            }
+                            inner_last_end = Some(i + 1);
                         }
                     }
                 }
@@ -541,7 +548,11 @@ fn scan_raw_boxed<'a>(pred: &'a str) -> Option<RawLatexAtom<'a>> {
         i += 1;
     }
 
-    let (start, end) = (first_start?, last_balanced_end?);
+    // Recover balanced inner boxes when an outer `\boxed{` is unclosed (`\boxed{broken \boxed{42}`)!
+    let (start, end) = match (first_start, last_balanced_end) {
+        (Some(s), Some(e)) => (s, e),
+        _ => (inner_first_start?, inner_last_end?),
+    };
     let content = &pred[start..end];
     let (final_end, is_percent) = consume_percent_suffix(pred, end);
     Some(RawLatexAtom {
@@ -971,8 +982,8 @@ fn collect_string_candidates<'a>(
     }
 }
 
-/// Canonicalize space-grouped thousands (`1 234 + 5` -> `1234 + 5`) and European decimal commas
-/// (`1+2,5` -> `1+2.5`, while keeping 3-digit thousands `1+2,345` intact) inside plain expressions.
+/// Canonicalize space-grouped thousands (`1 234 + 5` -> `1234 + 5`), comma thousands (`1+1,000,000`,
+/// `1+1,234.5`), and European decimal commas (`1+2,5` -> `1+2.5`) across complete numeric literals.
 fn canonicalize_plain_expr_numbers(s: &str) -> String {
     let bytes = s.as_bytes();
     let n = bytes.len();
@@ -983,11 +994,11 @@ fn canonicalize_plain_expr_numbers(s: &str) -> String {
             let num_start = i;
             let prev_is_dot = num_start > 0 && bytes[num_start - 1] == b'.';
             while i < n && bytes[i].is_ascii_digit() {
-                out.push(bytes[i] as char);
                 i += 1;
             }
             let lead_digits = i - num_start;
-            // Space-separated thousands groups: `[1-9]\d{0,2}(?: \d{3})+`
+
+            // Case 1: Space-separated thousands groups `[1-9]\d{0,2}(?: \d{3})+`
             if !prev_is_dot
                 && lead_digits >= 1
                 && lead_digits <= 3
@@ -999,6 +1010,7 @@ fn canonicalize_plain_expr_numbers(s: &str) -> String {
                 && bytes[i + 3].is_ascii_digit()
                 && !(i + 4 < n && bytes[i + 4].is_ascii_digit())
             {
+                out.push_str(&s[num_start..i]);
                 while i + 4 <= n
                     && bytes[i] == b' '
                     && bytes[i + 1].is_ascii_digit()
@@ -1006,31 +1018,51 @@ fn canonicalize_plain_expr_numbers(s: &str) -> String {
                     && bytes[i + 3].is_ascii_digit()
                     && !(i + 4 < n && bytes[i + 4].is_ascii_digit())
                 {
-                    out.push(bytes[i + 1] as char);
-                    out.push(bytes[i + 2] as char);
-                    out.push(bytes[i + 3] as char);
+                    out.push_str(&s[i + 1..i + 4]);
                     i += 4;
                 }
                 continue;
             }
-            // Decimal comma vs thousands comma: `2,5` or `1,25` or `1,2345` -> `.`, while `1,234` stays `,`
+
+            // Case 2: Consume ALL comma-separated digit groups belonging to this literal before deciding
             if !prev_is_dot && i + 1 < n && bytes[i] == b',' && bytes[i + 1].is_ascii_digit() {
-                let mut j = i + 1;
-                while j < n && bytes[j].is_ascii_digit() {
-                    j += 1;
+                let mut groups: Vec<(usize, usize)> = Vec::new();
+                let mut j = i;
+                while j + 1 < n && bytes[j] == b',' && bytes[j + 1].is_ascii_digit() {
+                    let g_start = j + 1;
+                    let mut g_end = g_start;
+                    while g_end < n && bytes[g_end].is_ascii_digit() {
+                        g_end += 1;
+                    }
+                    groups.push((g_start, g_end));
+                    j = g_end;
                 }
-                let after_digits = j - (i + 1);
-                let is_thousands = after_digits == 3
-                    && lead_digits <= 3
-                    && bytes[num_start] != b'0'
-                    && !(j < n && bytes[j] == b'.');
-                if !is_thousands {
-                    out.push('.');
-                    out.push_str(&s[i + 1..j]);
+                let has_trailing_dot = j < n && bytes[j] == b'.';
+                let all_len_3 = groups.iter().all(|&(a, b)| b - a == 3);
+                let is_thousands = all_len_3 && lead_digits <= 3 && bytes[num_start] != b'0';
+
+                out.push_str(&s[num_start..i]);
+                if is_thousands {
+                    // Valid thousands literal (`1,000,000`, `1,234.5`, `2,345`) -> strip all commas!
+                    for (a, b) in groups {
+                        out.push_str(&s[a..b]);
+                    }
                     i = j;
-                    continue;
+                } else if groups.len() == 1 && !has_trailing_dot {
+                    // Single non-thousands comma without trailing `.` (`2,5`, `0,25`, `1,2345`) -> decimal `.`
+                    let (a, b) = groups[0];
+                    out.push('.');
+                    out.push_str(&s[a..b]);
+                    i = j;
+                } else {
+                    // Ambiguous/malformed comma sequence: preserve verbatim
+                    out.push_str(&s[i..j]);
+                    i = j;
                 }
+                continue;
             }
+
+            out.push_str(&s[num_start..i]);
             continue;
         }
         let ch = s[i..].chars().next().unwrap();

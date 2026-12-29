@@ -599,6 +599,23 @@ def test_astra_round6_regressions():
     pw2 = r"\begin{cases}2 & x > \pi - 10^{-20} \\ 1 & x \le \pi\end{cases}"
     assert V(pw1, pw2) is False
 
+    # Round-7 diff regressions:
+    # Multi-group thousands & thousands+decimal in plain expressions
+    assert verify(L("1000001"), parse("1+1,000,000")) is True
+    assert verify(L("1235.5"), parse("1+1,234.5")) is True
+    # Boxed compound expression followed by percent keeps grouping
+    assert verify(L("0.03"), parse(r"$\boxed{1+2}\%$")) is True
+    assert verify(L("1.02"), parse(r"$\boxed{1+2}\%$")) is False
+    # Unclosed outer box still recovers balanced inner box
+    assert verify(L("42"), parse(r"\boxed{broken \boxed{42}")) is True
+    # MathExpr.__eq__ rejects Python containers
+    assert (L("1")[0] == [1]) is False
+    assert (L("1")[0] == (1,)) is False
+    assert (L("1")[0] == "1") is False
+    # Outer additive constant does not trigger hyperbolic overflow
+    assert V(r"1000 + \tanh(x)", r"1000 + \frac{\sinh(x)}{\cosh(x)}") is True
+
+
 
 
 

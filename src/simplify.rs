@@ -1220,6 +1220,33 @@ pub struct NumInterval {
     pub end_expr: Expr,
 }
 
+/// Compare two endpoints conservatively, resolving shared symbolic offsets (`(π + 1/10^12) - π`)
+/// via exact symbolic simplification + rational evaluation before declaring them indeterminate!
+fn cmp_endpoints_with_symbolic_diff(
+    a: &Endpoint,
+    a_expr: &Expr,
+    b: &Endpoint,
+    b_expr: &Expr,
+    budget: &BudgetConfig,
+) -> Option<std::cmp::Ordering> {
+    if let Some(ord) = a.cmp_conservative(b) {
+        return Some(ord);
+    }
+    if a_expr == b_expr {
+        return Some(std::cmp::Ordering::Equal);
+    }
+    let diff = simplify_basic(
+        Expr::Add(vec![a_expr.clone(), Expr::Neg(Box::new(b_expr.clone()))]),
+        budget,
+    );
+    if diff.free_symbols().is_empty() && !diff.contains_nan_or_zoo() {
+        if let Some(r) = eval_exact_or_dec_rational(&diff, budget, 0) {
+            return Some(r.cmp(&BigRational::zero()));
+        }
+    }
+    None
+}
+
 impl NumInterval {
     fn full_line() -> Self {
         Self {
@@ -1232,48 +1259,66 @@ impl NumInterval {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        match self.start.cmp_conservative(&self.end) {
+    fn is_empty(&self, budget: &BudgetConfig) -> bool {
+        match cmp_endpoints_with_symbolic_diff(
+            &self.start,
+            &self.start_expr,
+            &self.end,
+            &self.end_expr,
+            budget,
+        ) {
             Some(std::cmp::Ordering::Greater) => true,
             Some(std::cmp::Ordering::Equal) => self.left_open || self.right_open,
-            None => (self.left_open || self.right_open) && self.start_expr == self.end_expr,
-            Some(std::cmp::Ordering::Less) => false,
+            _ => false,
         }
     }
 
-    fn is_singleton(&self) -> bool {
+    fn is_singleton(&self, budget: &BudgetConfig) -> bool {
         !self.left_open
             && !self.right_open
             && self.start.is_finite()
-            && (self.start.cmp_conservative(&self.end) == Some(std::cmp::Ordering::Equal)
-                || self.start_expr == self.end_expr)
+            && cmp_endpoints_with_symbolic_diff(
+                &self.start,
+                &self.start_expr,
+                &self.end,
+                &self.end_expr,
+                budget,
+            ) == Some(std::cmp::Ordering::Equal)
     }
 
     /// Conservative intersection check for disjointness proofs: returns `true` if the two intervals
     /// MIGHT overlap (including whenever approximate endpoints fall within f64 uncertainty!).
-    fn may_overlap(&self, other: &NumInterval) -> bool {
+    fn may_overlap(&self, other: &NumInterval, budget: &BudgetConfig) -> bool {
         use std::cmp::Ordering;
-        // Disjoint only if strictly separated: `self.end < other.start` or `other.end < self.start`
-        // (or equal with at least one open endpoint, proven via exact comparison or identical AST!)
-        let sep_left = match self.end.cmp_conservative(&other.start) {
+        let sep_left = match cmp_endpoints_with_symbolic_diff(
+            &self.end,
+            &self.end_expr,
+            &other.start,
+            &other.start_expr,
+            budget,
+        ) {
             Some(Ordering::Less) => true,
             Some(Ordering::Equal) => self.right_open || other.left_open,
-            None => (self.right_open || other.left_open) && self.end_expr == other.start_expr,
-            Some(Ordering::Greater) => false,
+            _ => false,
         };
         if sep_left {
             return false;
         }
-        let sep_right = match other.end.cmp_conservative(&self.start) {
+        let sep_right = match cmp_endpoints_with_symbolic_diff(
+            &other.end,
+            &other.end_expr,
+            &self.start,
+            &self.start_expr,
+            budget,
+        ) {
             Some(Ordering::Less) => true,
             Some(Ordering::Equal) => other.right_open || self.left_open,
-            None => (other.right_open || self.left_open) && other.end_expr == self.start_expr,
-            Some(Ordering::Greater) => false,
+            _ => false,
         };
         !sep_right
     }
 
-    fn intersect(&self, other: &NumInterval) -> Option<NumInterval> {
+    fn intersect(&self, other: &NumInterval, budget: &BudgetConfig) -> Option<NumInterval> {
         use std::cmp::Ordering;
         let (start, left_open, start_expr) = match self.start.cmp_exact(&other.start)? {
             Ordering::Greater => (self.start.clone(), self.left_open, self.start_expr.clone()),
@@ -1303,15 +1348,15 @@ impl NumInterval {
             start_expr,
             end_expr,
         };
-        if res.is_empty() { None } else { Some(res) }
+        if res.is_empty(budget) { None } else { Some(res) }
     }
 
-    fn to_expr(&self) -> Expr {
-        if self.is_empty() {
+    fn to_expr(&self, budget: &BudgetConfig) -> Expr {
+        if self.is_empty(budget) {
             return Expr::EmptySet;
         }
         // Canonicalize closed degenerate singleton `[a, a]` to `FiniteSet([a])` only on exact equality!
-        if self.is_singleton() {
+        if self.is_singleton(budget) {
             return Expr::FiniteSet(vec![self.start_expr.clone()]);
         }
         Expr::Interval {
@@ -1478,17 +1523,17 @@ fn collect_interval_leaves(
     }
 }
 
-fn intervals_to_set_expr(merged: &[NumInterval]) -> Expr {
+fn intervals_to_set_expr(merged: &[NumInterval], budget: &BudgetConfig) -> Expr {
     if merged.is_empty() {
         return Expr::EmptySet;
     }
     if merged.len() == 1 {
-        return merged[0].to_expr();
+        return merged[0].to_expr(budget);
     }
-    if merged.iter().all(|iv| iv.is_singleton()) {
+    if merged.iter().all(|iv| iv.is_singleton(budget)) {
         return Expr::FiniteSet(merged.iter().map(|iv| iv.start_expr.clone()).collect());
     }
-    Expr::Union(merged.iter().map(|i| i.to_expr()).collect())
+    Expr::Union(merged.iter().map(|i| i.to_expr(budget)).collect())
 }
 
 /// Canonicalize unions of real intervals/finite sets and closed/half-open degenerate intervals,
@@ -1527,8 +1572,8 @@ pub fn normalize_interval_set_budgeted(
     if !collect_interval_leaves(expr, budget, eb, &mut ivs) {
         return None;
     }
-    let merged = normalize_intervals(ivs);
-    Some(intervals_to_set_expr(&merged))
+    let merged = normalize_intervals(ivs, budget);
+    Some(intervals_to_set_expr(&merged, budget))
 }
 
 pub fn normalize_interval_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
@@ -1539,6 +1584,7 @@ pub fn normalize_interval_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr
 fn intersect_interval_lists_budgeted(
     a: &[NumInterval],
     b: &[NumInterval],
+    budget: &BudgetConfig,
     eb: &mut EvalBudget,
 ) -> Option<Vec<NumInterval>> {
     let mut out = Vec::new();
@@ -1547,17 +1593,17 @@ fn intersect_interval_lists_budgeted(
             if !eb.tick() || out.len() >= 512 {
                 return None;
             }
-            if let Some(inter) = ia.intersect(ib) {
+            if let Some(inter) = ia.intersect(ib, budget) {
                 out.push(inter);
             }
         }
     }
-    Some(normalize_intervals(out))
+    Some(normalize_intervals(out, budget))
 }
 
-fn normalize_intervals(mut ivs: Vec<NumInterval>) -> Vec<NumInterval> {
+fn normalize_intervals(mut ivs: Vec<NumInterval>, budget: &BudgetConfig) -> Vec<NumInterval> {
     use std::cmp::Ordering;
-    ivs.retain(|i| !i.is_empty());
+    ivs.retain(|i| !i.is_empty(budget));
     ivs.sort_by(|a, b| {
         a.start
             .cmp_exact(&b.start)
@@ -1618,10 +1664,10 @@ pub fn relation_to_set_budgeted(
 
     for rel in rels {
         let ivs = single_relation_to_intervals(rel, &var, budget, eb)?;
-        current = intersect_interval_lists_budgeted(&current, &ivs, eb)?;
+        current = intersect_interval_lists_budgeted(&current, &ivs, budget, eb)?;
     }
 
-    Some(intervals_to_set_expr(&current))
+    Some(intervals_to_set_expr(&current, budget))
 }
 
 pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
@@ -1672,7 +1718,7 @@ pub fn conditions_pairwise_disjoint(
             let Some(ivs) = single_relation_to_intervals(rel, &var, budget, eb) else {
                 return false;
             };
-            let Some(next) = intersect_interval_lists_budgeted(&current, &ivs, eb) else {
+            let Some(next) = intersect_interval_lists_budgeted(&current, &ivs, budget, eb) else {
                 return false;
             };
             current = next;
@@ -1690,7 +1736,7 @@ pub fn conditions_pairwise_disjoint(
                     if !eb.tick() {
                         return false;
                     }
-                    if ia.may_overlap(ib) {
+                    if ia.may_overlap(ib, budget) {
                         return false;
                     }
                 }

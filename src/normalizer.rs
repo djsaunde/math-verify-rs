@@ -292,7 +292,15 @@ pub fn extract_boxed_content(text: &str, mode: BoxedMode) -> String {
                     && (after.starts_with("\\%") || after.starts_with('%'));
                 let content_owned;
                 let content = if has_trailing_pct {
-                    content_owned = format!("{}\\%", raw_content);
+                    // Wrap compound expressions (`\boxed{1+2}\%` -> `(1+2)\% = 0.03`, not `1+2\% = 1.02`)!
+                    content_owned = if raw_content
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.')
+                    {
+                        format!("{}\\%", raw_content)
+                    } else {
+                        format!("({})\\%", raw_content)
+                    };
                     content_owned.as_str()
                 } else {
                     raw_content

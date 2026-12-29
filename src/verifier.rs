@@ -1852,7 +1852,8 @@ fn probe_symbolic_equivalence(
         let mut valid_real = 0usize;
         let mut domain_mismatch = 0usize;
         let num_real_samples = if !int_bound_vars.is_empty() { 8 } else { 12 };
-        let ast_scale = collect_ast_threshold_scale(gold, 0).max(collect_ast_threshold_scale(pred, 0));
+        let ast_scale = collect_ast_threshold_scale(gold, false, 0)
+            .max(collect_ast_threshold_scale(pred, false, 0));
         const INT_BOUND_SCHEDULE: [f64; 8] = [1.0, 2.0, 3.0, 5.0, 7.0, 11.0, 15.0, 21.0];
 
         for s_idx in 0..num_real_samples {
@@ -1956,7 +1957,10 @@ fn probe_symbolic_equivalence(
     valid_complex >= 4 && complex_mismatch == 0
 }
 
-fn collect_ast_threshold_scale(expr: &Expr, depth: usize) -> f64 {
+/// Extract threshold scale ONLY from constants appearing inside discontinuous/threshold ops
+/// (`Max`, `Min`, `Abs`, `Floor`, `Ceil`, `Mod`, `Sign`, `Piecewise`), avoiding irrelevant outer
+/// additive constants like `1000 + tanh(x)` that would overflow `sinh`/`cosh`!
+fn collect_ast_threshold_scale(expr: &Expr, in_threshold: bool, depth: usize) -> f64 {
     if depth > 32 {
         return 0.0;
     }
@@ -1966,22 +1970,46 @@ fn collect_ast_threshold_scale(expr: &Expr, depth: usize) -> f64 {
         if a.is_finite() && a <= 1e4 { a } else { 0.0 }
     };
     match expr {
-        Expr::Int(n) => n.to_string().parse::<f64>().map_or(0.0, clamp_c),
-        Expr::Float(f, _) => clamp_c(*f),
-        Expr::Neg(a) | Expr::Percent(a) => collect_ast_threshold_scale(a, d),
+        Expr::Int(n) if in_threshold => n.to_string().parse::<f64>().map_or(0.0, clamp_c),
+        Expr::Float(f, _) if in_threshold => clamp_c(*f),
+        Expr::Neg(a) | Expr::Percent(a) => collect_ast_threshold_scale(a, in_threshold, d),
         Expr::Add(v) | Expr::Mul(v) => v
             .iter()
-            .map(|x| collect_ast_threshold_scale(x, d))
+            .map(|x| collect_ast_threshold_scale(x, in_threshold, d))
             .fold(0.0, f64::max),
-        Expr::Div(a, b) | Expr::Pow(a, b) => {
-            collect_ast_threshold_scale(a, d).max(collect_ast_threshold_scale(b, d))
-        }
+        Expr::Div(a, b) | Expr::Pow(a, b) => collect_ast_threshold_scale(a, in_threshold, d)
+            .max(collect_ast_threshold_scale(b, in_threshold, d)),
         Expr::Func {
-            kind: FuncKind::Max | FuncKind::Min | FuncKind::Abs | FuncKind::Floor | FuncKind::Ceil | FuncKind::Mod | FuncKind::Sign,
+            kind:
+                FuncKind::Max
+                | FuncKind::Min
+                | FuncKind::Abs
+                | FuncKind::Floor
+                | FuncKind::Ceil
+                | FuncKind::Mod
+                | FuncKind::Sign,
             args,
         } => args
             .iter()
-            .map(|x| collect_ast_threshold_scale(x, d))
+            .map(|x| collect_ast_threshold_scale(x, true, d))
+            .fold(0.0, f64::max),
+        Expr::Piecewise(branches) => branches
+            .iter()
+            .map(|(v, c)| {
+                let sv = collect_ast_threshold_scale(v, in_threshold, d);
+                let sc = c
+                    .as_ref()
+                    .map_or(0.0, |cond| collect_ast_threshold_scale(cond, true, d));
+                sv.max(sc)
+            })
+            .fold(0.0, f64::max),
+        Expr::Relation { lhs, rhs, .. } if in_threshold => {
+            collect_ast_threshold_scale(lhs, true, d)
+                .max(collect_ast_threshold_scale(rhs, true, d))
+        }
+        Expr::And(v) if in_threshold => v
+            .iter()
+            .map(|x| collect_ast_threshold_scale(x, true, d))
             .fold(0.0, f64::max),
         _ => 0.0,
     }

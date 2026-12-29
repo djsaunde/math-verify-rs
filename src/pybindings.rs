@@ -41,7 +41,19 @@ impl PyMathExpr {
             let b = other_expr.inner.clone();
             return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
         }
-        // Share exact conversion logic with `verify()` (handles `Decimal`, `Fraction`, `bool`, `int` subclasses)
+        // Reject Python containers, strings, bytes, and booleans (`MathExpr(1) == [1]` must be False!)
+        if other.is_instance_of::<PyBool>()
+            || other.is_instance_of::<PyString>()
+            || other.is_instance_of::<PyList>()
+            || other.is_instance_of::<pyo3::types::PyTuple>()
+            || other.is_instance_of::<pyo3::types::PyDict>()
+            || other.is_instance_of::<pyo3::types::PySet>()
+            || other.is_instance_of::<pyo3::types::PyFrozenSet>()
+            || other.is_instance_of::<pyo3::types::PyBytes>()
+        {
+            return false;
+        }
+        // Share exact conversion logic with `verify()` (handles `Decimal`, `Fraction`, `int` subclasses, `float`)
         match py_single_to_parsed_item(other, &cfg.budget) {
             Ok(ParsedItem::Expr(b)) => {
                 let a = self.inner.clone();

@@ -938,8 +938,10 @@ pub fn eval_exact_rational(expr: &Expr, budget: &BudgetConfig, depth: usize) -> 
             if b.is_zero() {
                 return None;
             }
-            let q = (&a / &b).floor();
-            a - q * b
+            // Euclidean modulo matching `f64::rem_euclid` (`5 mod -3 == 2`, `-5 mod 3 == 1`)!
+            let abs_b = b.abs();
+            let q = (&a / &abs_b).floor();
+            a - q * abs_b
         }
         Expr::Func {
             kind: FuncKind::Binom,
@@ -1786,15 +1788,15 @@ pub fn eval_limit_real_budgeted(
                     break;
                 }
             }
-            // Reject if budget exhausted or farthest samples toward infinity are undefined
-            if budget.steps_left == 0 || budget.is_timed_out() || invalid_tail >= 2 {
+            // Reject if budget genuinely exhausted (failed tick) or farthest samples are undefined
+            if budget.is_exhausted() || invalid_tail >= 2 {
                 return None;
             }
             extrapolate_sequence(&vals)
         };
         let a = run_inf_seq(13.7, 3.713, &mut local, budget)?;
         let b = run_inf_seq(19.3, 4.197, &mut local, budget)?;
-        if budget.steps_left == 0 || budget.is_timed_out() {
+        if budget.is_exhausted() {
             return None;
         }
         return agree_limits(a, b, 1e-4);
@@ -1831,8 +1833,8 @@ pub fn eval_limit_real_budgeted(
                 }
                 h *= ratio;
             }
-            // Reject if budget exhausted or closest samples to `pt` are undefined
-            if budget.steps_left == 0 || budget.is_timed_out() || invalid_tail >= 2 {
+            // Reject if budget genuinely exhausted or closest samples to `pt` are undefined
+            if budget.is_exhausted() || invalid_tail >= 2 {
                 return None;
             }
             extrapolate_sequence(&vals)
@@ -1845,7 +1847,7 @@ pub fn eval_limit_real_budgeted(
         // and NEVER fail open if `eval_at` returned `None` due to budget exhaustion (P0-30)!
         if agreed.is_infinite() {
             let at_pt = eval_at(local, pt, budget);
-            if budget.steps_left == 0 || budget.is_timed_out() {
+            if budget.is_exhausted() {
                 return None;
             }
             if let Some(v) = at_pt {
