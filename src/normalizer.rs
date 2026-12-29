@@ -293,17 +293,71 @@ pub fn extract_boxed_content(text: &str, mode: BoxedMode) -> String {
                 let content_owned;
                 let content = if has_trailing_pct {
                     // Wrap only compound arithmetic (`\boxed{1+2}\%` -> `(1+2)\%`),
-                    // keep plain/thousands numbers unparenthesized (`\boxed{1,200}\%` -> `1,200\%`),
-                    // and apply `%` to the RHS of assignments (`\boxed{x=50}\%` -> `x=50\%`)!
+                    // keep plain or valid thousands-grouped numbers unparenthesized (`\boxed{1,200}\%`),
+                    // and apply `%` to the RHS of top-level assignments (`\boxed{x=50}\%`, ignoring `_{k=1}`)!
+                    let is_valid_thousands = |t: &str| -> bool {
+                        let base = t.split('.').next().unwrap_or("");
+                        if t.split('.').count() > 2 {
+                            return false;
+                        }
+                        if let Some(frac) = t.split('.').nth(1) {
+                            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                                return false;
+                            }
+                        }
+                        let mut parts = base.split(',');
+                        let Some(first) = parts.next() else {
+                            return false;
+                        };
+                        if first.is_empty()
+                            || first.len() > 3
+                            || first.starts_with('0')
+                            || !first.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            return false;
+                        }
+                        let mut count = 0usize;
+                        for g in parts {
+                            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                                return false;
+                            }
+                            count += 1;
+                        }
+                        count >= 1
+                    };
                     let is_simple_atom = |s: &str| -> bool {
                         let t = s.trim();
-                        !t.is_empty()
-                            && t.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b',')
+                        if t.is_empty() {
+                            return false;
+                        }
+                        if t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+                            return true;
+                        }
+                        is_valid_thousands(t)
+                    };
+                    let top_level_eq = {
+                        let bs = raw_content.as_bytes();
+                        let mut depth = 0usize;
+                        let mut idx = 0usize;
+                        let mut last_eq = None;
+                        while idx < bs.len() {
+                            match bs[idx] {
+                                b'\\' => {
+                                    idx += 2;
+                                    continue;
+                                }
+                                b'{' | b'(' | b'[' => depth += 1,
+                                b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+                                b'=' if depth == 0 => last_eq = Some(idx),
+                                _ => {}
+                            }
+                            idx += 1;
+                        }
+                        last_eq
                     };
                     content_owned = if is_simple_atom(raw_content) {
                         format!("{}\\%", raw_content)
-                    } else if let Some(eq_idx) = raw_content.rfind('=') {
+                    } else if let Some(eq_idx) = top_level_eq {
                         let lhs = &raw_content[..=eq_idx];
                         let rhs = raw_content[eq_idx + 1..].trim();
                         if is_simple_atom(rhs) {

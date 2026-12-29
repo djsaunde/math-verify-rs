@@ -622,6 +622,14 @@ def test_astra_round6_regressions():
     assert verify(L("42"), parse(r"\boxed{broken \boxed{\boxed{42}}")) is True
     assert V(r"x^{2}_{m\cdot u}", r"x^{2}_{\mu}") is False
 
+    # Round-9 diff regressions:
+    assert V(r"\sqrt{1000+x^2}", r"\sqrt{1000+x^2}+\max(0, 10-|x-50|)") is False
+    assert V(r"\sqrt{1000+x^2}+\tanh(x)", r"\sqrt{1000+x^2}+\frac{\sinh(x)}{\cosh(x)}") is True
+    assert V("2", r"\sin^2(x_{mn})+\cos^2(x_{mn})=2") is False
+    assert verify(L("0.03"), parse(r"$\boxed{\sum_{k=1}^{2}k}\%$")) is True
+    assert verify(L("1, 0.02"), parse(r"$\boxed{1,2}\%$")) is False
+
+
 
 
 

@@ -459,7 +459,13 @@ fn equation_is_consistent(expr: &Expr, cfg: &VerifyConfig, d: usize, eb: &mut Ev
             lhs,
             rhs,
         } => {
-            if !lhs.undefined_func_names().is_empty() {
+            // Only skip consistency probing for genuine user undefined functions (`f(x)`),
+            // NOT synthetic subscript nodes (`__sub_x` from `x_{mn}`)!
+            if lhs
+                .undefined_func_names()
+                .iter()
+                .any(|n| !n.starts_with("__sub_"))
+            {
                 return true;
             }
             if matches!(lhs.as_ref(), Expr::Symbol(s) if s == "e") {
@@ -1847,16 +1853,31 @@ fn probe_symbolic_equivalence(
     // while `\overline{x} == x` is still rejected over C!
     let force_complex = contains_complex_only_op(gold) || contains_complex_only_op(pred);
 
-    // Phase A: 12 independent real probes (positive, negative, mixed, plus AST-guided scale beyond threshold constants!)
+    // Phase A: 12 independent real probes + targeted probes for every distinct AST threshold scale!
     if !force_complex {
         let mut valid_real = 0usize;
         let mut domain_mismatch = 0usize;
-        let num_real_samples = if !int_bound_vars.is_empty() { 8 } else { 12 };
-        let ast_scale = collect_ast_threshold_scale(gold, false, 0)
-            .max(collect_ast_threshold_scale(pred, false, 0));
+        let base_samples = if !int_bound_vars.is_empty() { 8 } else { 12 };
+        let has_exp_hyp = contains_exp_or_hyperbolic(gold, 0) || contains_exp_or_hyperbolic(pred, 0);
+        let max_extra_scale = if has_exp_hyp { 250.0 } else { 1e4 };
+        let mut raw_scales = Vec::new();
+        collect_ast_threshold_scales(gold, false, 0, max_extra_scale, &mut raw_scales);
+        collect_ast_threshold_scales(pred, false, 0, max_extra_scale, &mut raw_scales);
+        raw_scales.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Keep up to 4 distinct scales (separated by >= 25%) so `sqrt(1000+x^2)` never masks `|x-50|`!
+        let mut distinct_scales: Vec<f64> = Vec::new();
+        for sc in raw_scales {
+            if sc >= 12.0 && distinct_scales.last().is_none_or(|&prev| sc > prev * 1.25) {
+                distinct_scales.push(sc);
+                if distinct_scales.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        let total_samples = base_samples + distinct_scales.len() * 2;
         const INT_BOUND_SCHEDULE: [f64; 8] = [1.0, 2.0, 3.0, 5.0, 7.0, 11.0, 15.0, 21.0];
 
-        for s_idx in 0..num_real_samples {
+        for s_idx in 0..total_samples {
             if !eb.tick() {
                 return false;
             }
@@ -1864,12 +1885,14 @@ fn probe_symbolic_equivalence(
             for (v_idx, vname) in vars.iter().enumerate() {
                 let val = if int_bound_vars.contains(vname) {
                     INT_BOUND_SCHEDULE[(s_idx + v_idx) % INT_BOUND_SCHEDULE.len()]
-                } else if ast_scale >= 12.0 && s_idx >= num_real_samples - 2 {
+                } else if s_idx >= base_samples {
+                    let extra_idx = s_idx - base_samples;
+                    let sc = distinct_scales[extra_idx / 2];
                     let seed = ((s_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03))
                         ^ ((v_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
                         ^ 0x9E37_79B9_7F4A_7C15;
-                    let mag = ast_scale + 1.7 + 4.3 * splitmix64_unit(seed);
-                    if s_idx == num_real_samples - 2 { mag } else { -mag }
+                    let mag = sc + 1.7 + 4.3 * splitmix64_unit(seed);
+                    if extra_idx % 2 == 0 { mag } else { -mag }
                 } else {
                     sample_independent_real(s_idx, v_idx, true)
                 };
@@ -1957,33 +1980,82 @@ fn probe_symbolic_equivalence(
     valid_complex >= 4 && complex_mismatch == 0
 }
 
-/// Extract threshold scale ONLY from constants appearing inside discontinuous/threshold ops
-/// (`Max`, `Min`, `Abs`, `Floor`, `Ceil`, `Mod`, `Sign`, `Piecewise`), avoiding irrelevant outer
-/// additive constants like `1000 + tanh(x)` that would overflow `sinh`/`cosh`!
-fn collect_ast_threshold_scale(expr: &Expr, in_threshold: bool, depth: usize) -> f64 {
+fn contains_exp_or_hyperbolic(expr: &Expr, depth: usize) -> bool {
     if depth > 32 {
-        return 0.0;
+        return false;
     }
     let d = depth + 1;
-    let clamp_c = |v: f64| -> f64 {
+    match expr {
+        Expr::Func {
+            kind:
+                FuncKind::Exp
+                | FuncKind::Sinh
+                | FuncKind::Cosh
+                | FuncKind::Tanh
+                | FuncKind::Coth
+                | FuncKind::Sech
+                | FuncKind::Csch,
+            ..
+        } => true,
+        Expr::Neg(a) | Expr::Percent(a) => contains_exp_or_hyperbolic(a, d),
+        Expr::Add(v) | Expr::Mul(v) => v.iter().any(|x| contains_exp_or_hyperbolic(x, d)),
+        Expr::Div(a, b) | Expr::Pow(a, b) => {
+            contains_exp_or_hyperbolic(a, d) || contains_exp_or_hyperbolic(b, d)
+        }
+        Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+            args.iter().any(|x| contains_exp_or_hyperbolic(x, d))
+        }
+        Expr::Piecewise(branches) => branches.iter().any(|(v, c)| {
+            contains_exp_or_hyperbolic(v, d)
+                || c.as_ref().is_some_and(|x| contains_exp_or_hyperbolic(x, d))
+        }),
+        _ => false,
+    }
+}
+
+/// Collect distinct threshold constants appearing inside discontinuous/branch ops
+/// (`Max`, `Min`, `Abs`, `Sqrt`, non-integer `Pow`, `Floor`, `Ceil`, `Mod`, `Sign`, `Piecewise`),
+/// bounded by `max_scale` so hyperbolic/exp identities never overflow on extra probes.
+fn collect_ast_threshold_scales(
+    expr: &Expr,
+    in_threshold: bool,
+    depth: usize,
+    max_scale: f64,
+    out: &mut Vec<f64>,
+) {
+    if depth > 32 || out.len() >= 32 {
+        return;
+    }
+    let d = depth + 1;
+    let push_c = |v: f64, out: &mut Vec<f64>| {
         let a = v.abs();
-        if a.is_finite() && a <= 1e4 { a } else { 0.0 }
+        if a.is_finite() && a >= 12.0 && a <= max_scale {
+            out.push(a);
+        }
     };
     match expr {
-        Expr::Int(n) if in_threshold => n.to_string().parse::<f64>().map_or(0.0, clamp_c),
-        Expr::Float(f, _) if in_threshold => clamp_c(*f),
-        Expr::Neg(a) | Expr::Percent(a) => collect_ast_threshold_scale(a, in_threshold, d),
-        Expr::Add(v) | Expr::Mul(v) => v
-            .iter()
-            .map(|x| collect_ast_threshold_scale(x, in_threshold, d))
-            .fold(0.0, f64::max),
-        Expr::Div(a, b) => collect_ast_threshold_scale(a, in_threshold, d)
-            .max(collect_ast_threshold_scale(b, in_threshold, d)),
+        Expr::Int(n) if in_threshold => {
+            if let Ok(v) = n.to_string().parse::<f64>() {
+                push_c(v, out);
+            }
+        }
+        Expr::Float(f, _) if in_threshold => push_c(*f, out),
+        Expr::Neg(a) | Expr::Percent(a) => {
+            collect_ast_threshold_scales(a, in_threshold, d, max_scale, out);
+        }
+        Expr::Add(v) | Expr::Mul(v) => {
+            for x in v {
+                collect_ast_threshold_scales(x, in_threshold, d, max_scale, out);
+            }
+        }
+        Expr::Div(a, b) => {
+            collect_ast_threshold_scales(a, in_threshold, d, max_scale, out);
+            collect_ast_threshold_scales(b, in_threshold, d, max_scale, out);
+        }
         Expr::Pow(a, b) => {
-            // Non-integer / fractional powers (`((100-x)^2)^(1/2)`) create branch/sign thresholds!
             let non_int_exp = !matches!(b.as_ref(), Expr::Int(_));
-            collect_ast_threshold_scale(a, in_threshold || non_int_exp, d)
-                .max(collect_ast_threshold_scale(b, in_threshold, d))
+            collect_ast_threshold_scales(a, in_threshold || non_int_exp, d, max_scale, out);
+            collect_ast_threshold_scales(b, in_threshold, d, max_scale, out);
         }
         Expr::Func {
             kind:
@@ -1996,29 +2068,29 @@ fn collect_ast_threshold_scale(expr: &Expr, in_threshold: bool, depth: usize) ->
                 | FuncKind::Mod
                 | FuncKind::Sign,
             args,
-        } => args
-            .iter()
-            .map(|x| collect_ast_threshold_scale(x, true, d))
-            .fold(0.0, f64::max),
-        Expr::Piecewise(branches) => branches
-            .iter()
-            .map(|(v, c)| {
-                let sv = collect_ast_threshold_scale(v, in_threshold, d);
-                let sc = c
-                    .as_ref()
-                    .map_or(0.0, |cond| collect_ast_threshold_scale(cond, true, d));
-                sv.max(sc)
-            })
-            .fold(0.0, f64::max),
-        Expr::Relation { lhs, rhs, .. } if in_threshold => {
-            collect_ast_threshold_scale(lhs, true, d)
-                .max(collect_ast_threshold_scale(rhs, true, d))
+        } => {
+            for x in args {
+                collect_ast_threshold_scales(x, true, d, max_scale, out);
+            }
         }
-        Expr::And(v) if in_threshold => v
-            .iter()
-            .map(|x| collect_ast_threshold_scale(x, true, d))
-            .fold(0.0, f64::max),
-        _ => 0.0,
+        Expr::Piecewise(branches) => {
+            for (v, c) in branches {
+                collect_ast_threshold_scales(v, in_threshold, d, max_scale, out);
+                if let Some(cond) = c {
+                    collect_ast_threshold_scales(cond, true, d, max_scale, out);
+                }
+            }
+        }
+        Expr::Relation { lhs, rhs, .. } if in_threshold => {
+            collect_ast_threshold_scales(lhs, true, d, max_scale, out);
+            collect_ast_threshold_scales(rhs, true, d, max_scale, out);
+        }
+        Expr::And(v) if in_threshold => {
+            for x in v {
+                collect_ast_threshold_scales(x, true, d, max_scale, out);
+            }
+        }
+        _ => {}
     }
 }
 
