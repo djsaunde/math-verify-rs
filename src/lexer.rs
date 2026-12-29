@@ -147,6 +147,41 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
     let mut tokens = Vec::with_capacity((n / 2).min(budget.max_tokens));
     let mut i = 0usize;
     let mut paren_bracket_depth: usize = 0;
+    // Track whether each open `(` belongs to a function call (`max(1,200)`) so plain mode
+    // never merges function arguments into thousands-separated numbers!
+    let mut paren_is_func_stack: Vec<bool> = Vec::new();
+    let mut func_arg_depth: usize = 0;
+    // Lazy O(n) brace-matching table so repeated unclosed `\text{` / `\phantom{` never scan quadratically
+    let mut brace_table: Option<Vec<usize>> = None;
+    let find_brace = |open: usize, brace_table: &mut Option<Vec<usize>>| -> Option<usize> {
+        if n <= 64 {
+            return crate::normalizer::find_matching_brace(bytes, open, n);
+        }
+        let tbl = brace_table.get_or_insert_with(|| {
+            let mut t = vec![usize::MAX; n];
+            let mut stack = Vec::new();
+            let mut k = 0;
+            while k < n {
+                match bytes[k] {
+                    b'\\' => {
+                        k += 2;
+                        continue;
+                    }
+                    b'{' => stack.push(k),
+                    b'}' => {
+                        if let Some(op) = stack.pop() {
+                            t[op] = k;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            t
+        });
+        let c = *tbl.get(open)?;
+        if c == usize::MAX { None } else { Some(c) }
+    };
 
     macro_rules! push_tok {
         ($tok:expr) => {{
@@ -233,18 +268,17 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                 i += 1;
                             }
                             if i < n && bytes[i] == b'{' {
-                                let name_start = i + 1;
-                                if let Some(rel) = input[name_start..].find('}') {
-                                    let env_name = input[name_start..name_start + rel].trim().to_string();
-                                    i = name_start + rel + 1;
+                                if let Some(close) = find_brace(i, &mut brace_table) {
+                                    let env_name = input[i + 1..close].trim().to_string();
+                                    i = close + 1;
                                     // For `\begin{array}{cc}`, skip the column spec `{cc}`
                                     if is_begin && env_name == "array" {
                                         while i < n && bytes[i].is_ascii_whitespace() {
                                             i += 1;
                                         }
                                         if i < n && bytes[i] == b'{' {
-                                            if let Some(rel2) = input[i + 1..].find('}') {
-                                                i = i + 1 + rel2 + 1;
+                                            if let Some(close2) = find_brace(i, &mut brace_table) {
+                                                i = close2 + 1;
                                             }
                                         }
                                     }
@@ -264,7 +298,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                 i += 1;
                             }
                             if i < n && bytes[i] == b'{' {
-                                if let Some(close) = crate::normalizer::find_matching_brace(bytes, i, n) {
+                                if let Some(close) = find_brace(i, &mut brace_table) {
                                     let inner = input[i + 1..close].trim();
                                     i = close + 1;
                                     if !inner.is_empty() {
@@ -323,7 +357,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                 i += 1;
                             }
                             if i < n && bytes[i] == b'{' {
-                                if let Some(close) = crate::normalizer::find_matching_brace(bytes, i, n) {
+                                if let Some(close) = find_brace(i, &mut brace_table) {
                                     let inner = input[i + 1..close].trim();
                                     i = close + 1;
                                     push_tok!(Token::Cmd(inner.to_string()));
@@ -332,7 +366,45 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                             }
                             continue;
                         }
-                        "mathbf" | "mathit" | "mathcal" | "mathbb" | "overline" | "bar" | "hat"
+                        "overline" | "bar" => {
+                            // Preserve complex conjugation (`\overline{i}`, `\overline{1+2i}`) while
+                            // keeping non-complex styling (`\overline{AB}`, `\bar{x}`) transparent.
+                            let mut probe = i;
+                            while probe < n && bytes[probe].is_ascii_whitespace() {
+                                probe += 1;
+                            }
+                            let is_complex_conj = if probe < n && bytes[probe] == b'{' {
+                                if let Some(close) = find_brace(probe, &mut brace_table) {
+                                    let inner = input[probe + 1..close].trim();
+                                    let b_in = inner.as_bytes();
+                                    let mut has_standalone_i = false;
+                                    for (idx, &ch) in b_in.iter().enumerate() {
+                                        if ch == b'i' {
+                                            let prev_alpha =
+                                                idx > 0 && b_in[idx - 1].is_ascii_alphabetic();
+                                            let next_alpha = idx + 1 < b_in.len()
+                                                && b_in[idx + 1].is_ascii_alphabetic();
+                                            if !prev_alpha && !next_alpha {
+                                                has_standalone_i = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    has_standalone_i
+                                } else {
+                                    false
+                                }
+                            } else {
+                                probe < n
+                                    && bytes[probe] == b'i'
+                                    && !(probe + 1 < n && bytes[probe + 1].is_ascii_alphabetic())
+                            };
+                            if is_complex_conj {
+                                push_tok!(Token::Cmd("conjugate".into()));
+                            }
+                            continue;
+                        }
+                        "mathbf" | "mathit" | "mathcal" | "mathbb" | "hat"
                         | "vec" | "overrightarrow" | "tilde" | "boldsymbol" | "rm" | "bf" | "it" => {
                             // Pure styling wrappers — unwrap inner content transparently
                             continue;
@@ -349,9 +421,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                 i += 1;
                             }
                             if i < n && bytes[i] == b'{' {
-                                if let Some(close) =
-                                    crate::normalizer::find_matching_brace(bytes, i, n)
-                                {
+                                if let Some(close) = find_brace(i, &mut brace_table) {
                                     i = close + 1;
                                 }
                             }
@@ -451,7 +521,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                     num.push('.');
                     i += 1;
                 } else if !has_dot
-                    && (plain_mode || paren_bracket_depth == 0)
+                    && ((plain_mode && func_arg_depth == 0) || paren_bracket_depth == 0)
                     && bytes[i] == b','
                     && i + 3 < n
                     && bytes[i + 1].is_ascii_digit()
@@ -584,11 +654,22 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                 i += 1;
             }
             b'(' => {
+                let is_func_call = matches!(
+                    tokens.last(),
+                    Some(Token::Cmd(_) | Token::Ident(_))
+                );
+                paren_is_func_stack.push(is_func_call);
+                if is_func_call {
+                    func_arg_depth += 1;
+                }
                 paren_bracket_depth += 1;
                 push_tok!(Token::LParen);
                 i += 1;
             }
             b')' => {
+                if paren_is_func_stack.pop() == Some(true) {
+                    func_arg_depth = func_arg_depth.saturating_sub(1);
+                }
                 paren_bracket_depth = paren_bracket_depth.saturating_sub(1);
                 push_tok!(Token::RParen);
                 i += 1;
@@ -672,7 +753,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                 match ch {
                     '−' | '–' | '—' => push_tok!(Token::Minus),
                     '×' | '·' => push_tok!(Token::Star),
-                    '÷' => push_tok!(Token::Slash),
+                    '÷' | '\u{2215}' | '\u{2044}' => push_tok!(Token::Slash),
                     '±' => push_tok!(Token::PlusMinus),
                     '∓' => push_tok!(Token::MinusPlus),
                     '≤' => push_tok!(Token::Le),

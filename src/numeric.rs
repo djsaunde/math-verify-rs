@@ -115,7 +115,10 @@ fn eval_undefined_func_c64(name: &str, args: &[Complex64]) -> Complex64 {
         let c1 = Complex64::new(seed((idx as u32 + 1) * 7), 0.0);
         let c2 = Complex64::new(seed((idx as u32 + 1) * 13), 0.0);
         let c3 = Complex64::new(seed((idx as u32 + 1) * 19), 0.0);
-        acc += c1 * (c2 * a + c3).sin() + c2 * (c1 * a - c3).cos();
+        // Unbounded smooth linear+trig mix so unary `f(x)` is NOT globally bounded (rejects `max(6, f(x)) == 6`)!
+        acc += Complex64::new(11.3, 0.0) * c1 * (c2 * a + c3).sin()
+            + Complex64::new(7.9, 0.0) * c2 * (c1 * a - c3).cos()
+            + Complex64::new(1.73, 0.0) * c3 * a;
         // Nonlinear cross-argument mixing prevents additive separability across arguments
         coupled = (coupled * (a + c3) + c1).sin() + c2 * a;
     }
@@ -243,7 +246,7 @@ pub fn eval_real_const_budgeted(
 }
 
 /// Extract the exponent `u` from `exp(u)` or `exp(u)^k` (`u * k`) so products like
-/// `exp(-800) * exp(400)^2` combine exponents before overflowing/underflowing!
+/// `exp(-800) * exp(400)^2` combine exponents before overflowing/underflowing.
 fn extract_exp_exponent(expr: &Expr) -> Option<Expr> {
     match expr {
         Expr::Func {
@@ -257,6 +260,30 @@ fn extract_exp_exponent(expr: &Expr) -> Option<Expr> {
             } = base.as_ref()
             {
                 if args.len() == 1 {
+                    return Some(Expr::Mul(vec![args[0].clone(), (**exp).clone()]));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Complex-safe `extract_exp_exponent`: only combines `exp(u)^k` when `k` is a proven integer
+/// (so `(exp(2*pi*i))^(1/2)` keeps its principal branch `1`, not `exp(pi*i) = -1`!).
+fn extract_exp_exponent_complex(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Func {
+            kind: FuncKind::Exp,
+            args,
+        } if args.len() == 1 => Some(args[0].clone()),
+        Expr::Pow(base, exp) => {
+            if let Expr::Func {
+                kind: FuncKind::Exp,
+                args,
+            } = base.as_ref()
+            {
+                if args.len() == 1 && matches!(exp.as_ref(), Expr::Int(_)) {
                     return Some(Expr::Mul(vec![args[0].clone(), (**exp).clone()]));
                 }
             }
@@ -459,6 +486,15 @@ fn eval_func_real(
     max_depth: usize,
     budget: &mut EvalBudget,
 ) -> Option<f64> {
+    // Handle `sign(exp(u))` before `exp(u)` can underflow to `0.0` (`sign(exp(-800)) == 1`, not `0`!)
+    if kind == FuncKind::Sign && args.len() == 1 {
+        if let Some(u_expr) = extract_exp_exponent(&args[0]) {
+            let uv = eval_real_budgeted(&u_expr, env, d, max_depth, budget)?;
+            if uv.is_finite() {
+                return Some(1.0);
+            }
+        }
+    }
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         let v = eval_real_budgeted(a, env, d, max_depth, budget)?;
@@ -622,7 +658,7 @@ pub fn eval_complex_budgeted(
             let mut exp_sum = Complex64::new(0.0, 0.0);
             let mut has_exp = false;
             for a in v {
-                if let Some(e_expr) = extract_exp_exponent(a) {
+                if let Some(e_expr) = extract_exp_exponent_complex(a) {
                     exp_sum += eval_complex_budgeted(&e_expr, env, d, max_depth, budget)?;
                     has_exp = true;
                     continue;
@@ -698,9 +734,9 @@ pub fn eval_complex_budgeted(
                     z.ln() / base.ln()
                 }
                 (FuncKind::Sqrt, &[z]) => z.sqrt(),
-                // Preserve real cube root branch for negative real arguments (P2-06: `\cbrt{-8} + i == -2 + i`)
+                // Preserve real cube root branch ONLY when imaginary part is exact zero (`cbrt(-1 + 1e-15i)` != `-1`!)
                 (FuncKind::Cbrt, &[z]) => {
-                    if z.im.abs() < 1e-14 && z.re < 0.0 {
+                    if z.im == 0.0 && z.re < 0.0 {
                         Complex64::new(z.re.cbrt(), 0.0)
                     } else {
                         z.powf(1.0 / 3.0)
@@ -709,7 +745,12 @@ pub fn eval_complex_budgeted(
                 (FuncKind::Abs, &[z]) => Complex64::new(z.norm(), 0.0),
                 (FuncKind::Re, &[z]) => Complex64::new(z.re, 0.0),
                 (FuncKind::Im, &[z]) => Complex64::new(z.im, 0.0),
-                (FuncKind::Arg, &[z]) => Complex64::new(z.arg(), 0.0),
+                (FuncKind::Arg, &[z]) => {
+                    if z.re == 0.0 && z.im == 0.0 {
+                        return None;
+                    }
+                    Complex64::new(z.arg(), 0.0)
+                }
                 (FuncKind::Conjugate, &[z]) => z.conj(),
                 (FuncKind::Gamma, &[z]) => gamma_c64(z),
                 (FuncKind::Factorial, &[z]) if z.im == 0.0 && z.re >= 0.0 && z.re <= 170.0 => {
@@ -786,7 +827,7 @@ pub fn eval_exact_rational(expr: &Expr, budget: &BudgetConfig, depth: usize) -> 
             Some(r.clone())
         }
     };
-    let d = depth + 1;
+    let d = depth.checked_add(1)?;
     let r = match expr {
         Expr::Int(n) => BigRational::from_integer(n.clone()),
         Expr::Rational(r) => r.clone(),
@@ -867,6 +908,39 @@ pub fn eval_exact_rational(expr: &Expr, budget: &BudgetConfig, depth: usize) -> 
             kind: FuncKind::Abs,
             args,
         } if args.len() == 1 => eval_exact_rational(&args[0], budget, d)?.abs(),
+        Expr::Func {
+            kind: FuncKind::Floor,
+            args,
+        } if args.len() == 1 => eval_exact_rational(&args[0], budget, d)?.floor(),
+        Expr::Func {
+            kind: FuncKind::Ceil,
+            args,
+        } if args.len() == 1 => eval_exact_rational(&args[0], budget, d)?.ceil(),
+        Expr::Func {
+            kind: FuncKind::Sign,
+            args,
+        } if args.len() == 1 => {
+            let v = eval_exact_rational(&args[0], budget, d)?;
+            BigRational::from_integer(BigInt::from(if v.is_positive() {
+                1
+            } else if v.is_negative() {
+                -1
+            } else {
+                0
+            }))
+        }
+        Expr::Func {
+            kind: FuncKind::Mod,
+            args,
+        } if args.len() == 2 => {
+            let a = eval_exact_rational(&args[0], budget, d)?;
+            let b = eval_exact_rational(&args[1], budget, d)?;
+            if b.is_zero() {
+                return None;
+            }
+            let q = (&a / &b).floor();
+            a - q * b
+        }
         Expr::Func {
             kind: FuncKind::Binom,
             args,
@@ -1223,10 +1297,18 @@ fn eval_dual_budgeted(
                         d: -u.d / (1.0 - u.v * u.v).sqrt(),
                     }
                 }
-                FuncKind::Atan => Dual {
-                    v: u.v.atan(),
-                    d: u.d / (1.0 + u.v * u.v),
-                },
+                FuncKind::Atan => {
+                    // Overflow-safe `u.d / (1 + u.v^2)` when `|u.v| > 1e100`
+                    let deriv = if u.v.abs() > 1e100 {
+                        (u.d / u.v) / (u.v + 1.0 / u.v)
+                    } else {
+                        u.d / (1.0 + u.v * u.v)
+                    };
+                    Dual {
+                        v: u.v.atan(),
+                        d: deriv,
+                    }
+                }
                 FuncKind::Sinh => Dual {
                     v: u.v.sinh(),
                     d: u.v.cosh() * u.d,
@@ -1704,14 +1786,17 @@ pub fn eval_limit_real_budgeted(
                     break;
                 }
             }
-            // Reject if the farthest samples toward infinity are undefined (e.g. `sign(sqrt(2000-x))`)
-            if invalid_tail >= 2 {
+            // Reject if budget exhausted or farthest samples toward infinity are undefined
+            if budget.steps_left == 0 || budget.is_timed_out() || invalid_tail >= 2 {
                 return None;
             }
             extrapolate_sequence(&vals)
         };
         let a = run_inf_seq(13.7, 3.713, &mut local, budget)?;
         let b = run_inf_seq(19.3, 4.197, &mut local, budget)?;
+        if budget.steps_left == 0 || budget.is_timed_out() {
+            return None;
+        }
         return agree_limits(a, b, 1e-4);
     }
 
@@ -1746,8 +1831,8 @@ pub fn eval_limit_real_budgeted(
                 }
                 h *= ratio;
             }
-            // Reject if the closest samples to `pt` are undefined (not a domain accumulation point!)
-            if invalid_tail >= 2 {
+            // Reject if budget exhausted or closest samples to `pt` are undefined
+            if budget.steps_left == 0 || budget.is_timed_out() || invalid_tail >= 2 {
                 return None;
             }
             extrapolate_sequence(&vals)
@@ -1756,10 +1841,15 @@ pub fn eval_limit_real_budgeted(
         let a = run_seq(0.1171, 0.2737, local, budget)?;
         let b = run_seq(0.0813, 0.3119, local, budget)?;
         let agreed = agree_limits(a, b, 1e-4)?;
-        // Never classify a function with a finite value at `pt` (e.g. `1/(x^2 + 10^{-20})` at `x=0`) as +/-infinity!
+        // Never classify a function with a finite value at `pt` (e.g. `1/(x^2 + 10^{-20})` at `x=0`) as +/-infinity,
+        // and NEVER fail open if `eval_at` returned `None` due to budget exhaustion (P0-30)!
         if agreed.is_infinite() {
-            if let Some(at_pt) = eval_at(local, pt, budget) {
-                if at_pt.is_finite() {
+            let at_pt = eval_at(local, pt, budget);
+            if budget.steps_left == 0 || budget.is_timed_out() {
+                return None;
+            }
+            if let Some(v) = at_pt {
+                if v.is_finite() {
                     return None;
                 }
             }

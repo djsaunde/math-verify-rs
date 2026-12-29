@@ -32,7 +32,7 @@ static TO_REMOVE_RE: Lazy<Regex> = Lazy::new(|| {
 
 static COMMAND_REPLACE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?P<math>\\math(?:rm|it|bf))|(?P<text>\\text(?:normal|bf|it|rm)|\\mbox)|(?P<frac>\\(?:d|t|c)frac)|(?P<decimal_space>\s\.)|(?P<decimal_brace>\{\.)|(?P<approx>~=)|(?P<comma>\s*\{\s*,\s*\})|(?P<and_or_text>,?\s*\\text\{\s*(?i:and|or)\s*\})|(?P<dot>,?\\ldots)|(?P<pct_text>\\text\{\s*(?:percentage|percent|pct)\s*\})|(?P<pct_word>\s*\b(?:percentage|percent|pct)\b)|(?P<infinity>\binfinity\b)|(?P<sqrt> sqrt)",
+        r"(?P<math>\\mathrm)|(?P<text>\\text(?:normal|bf|it|rm)|\\mbox)|(?P<frac>\\(?:d|t|c)frac)|(?P<decimal_space>\s\.)|(?P<decimal_brace>\{\.)|(?P<approx>~=)|(?P<comma>\s*\{\s*,\s*\})|(?P<and_or_text>,?\s*\\text\{\s*(?i:and|or)\s*\})|(?P<dot>,?\\ldots)|(?P<pct_text>\\text\{\s*(?:percentage|percent|pct)\s*\})|(?P<pct_word>\s*\b(?:percentage|percent|pct)\b)|(?P<infinity>\binfinity\b)|(?P<sqrt> sqrt)",
     )
     .unwrap()
 });
@@ -251,11 +251,17 @@ pub fn extract_boxed_content(text: &str, mode: BoxedMode) -> String {
     let mut current_pos = text.len();
     let mut max_pos = text.len();
     let mut last_boxed_start: Option<usize> = None;
+    let mut boxed_idx = text.rfind("\\boxed");
+    let mut fbox_idx = text.rfind("\\fbox");
 
     loop {
         let slice = &text[..current_pos];
-        let boxed_idx = slice.rfind("\\boxed");
-        let fbox_idx = slice.rfind("\\fbox");
+        if boxed_idx.is_some_and(|b| b >= current_pos) {
+            boxed_idx = slice.rfind("\\boxed");
+        }
+        if fbox_idx.is_some_and(|f| f >= current_pos) {
+            fbox_idx = slice.rfind("\\fbox");
+        }
         let (start_idx, cmd_len) = match (boxed_idx, fbox_idx) {
             (None, None) => break,
             (Some(b), None) => (b, 6),
@@ -279,7 +285,18 @@ pub fn extract_boxed_content(text: &str, mode: BoxedMode) -> String {
 
         if bytes[next_pos] == b'{' {
             if let Some(close_pos) = find_matching_brace(bytes, next_pos, max_pos) {
-                let content = text[next_pos + 1..close_pos].trim();
+                let raw_content = text[next_pos + 1..close_pos].trim();
+                // Preserve immediately following `%` / `\%` suffix outside `\boxed{...}` (`$\boxed{50}\%$` -> `50\%`)
+                let after = text[close_pos + 1..max_pos].trim_start();
+                let has_trailing_pct = !raw_content.ends_with('%')
+                    && (after.starts_with("\\%") || after.starts_with('%'));
+                let content_owned;
+                let content = if has_trailing_pct {
+                    content_owned = format!("{}\\%", raw_content);
+                    content_owned.as_str()
+                } else {
+                    raw_content
+                };
                 if mode == BoxedMode::Last {
                     if let Some(prev_start) = last_boxed_start {
                         let prev_text = results.last().map(|s| s.as_str()).unwrap_or("");

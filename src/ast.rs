@@ -364,12 +364,12 @@ impl Expr {
         }
     }
 
-    /// True if this expression evaluates to a matrix (even if unevaluated like `A^17` or `A^T`).
+    /// True if this expression evaluates to a matrix (even if unevaluated like `A^17`, `A^T`, or `A/2`).
     pub fn is_matrix_valued(&self) -> bool {
         match self {
             Expr::Matrix { .. } | Expr::Transpose(_) => true,
             Expr::Neg(a) => a.is_matrix_valued(),
-            Expr::Pow(a, _) => a.is_matrix_valued(),
+            Expr::Div(a, _) | Expr::Pow(a, _) => a.is_matrix_valued(),
             Expr::Add(v) | Expr::Mul(v) => v.iter().any(|x| x.is_matrix_valued()),
             _ => false,
         }
@@ -676,6 +676,260 @@ impl Expr {
         out
     }
 
+    /// Depth-bounded unambiguous structural encoding (variant tags + arity + children) so
+    /// distinct argument trees like `Intersection(Union({x},{1}),{2})` vs `Union({x},Intersection({1},{2}))`
+    /// never collide (unlike `Display`).
+    pub fn structural_id(&self) -> String {
+        fn write_id(e: &Expr, out: &mut String, depth: usize) {
+            use std::fmt::Write;
+            if depth > 64 {
+                out.push_str("#MAXDEPTH");
+                return;
+            }
+            let d = depth + 1;
+            match e {
+                Expr::Int(n) => {
+                    let _ = write!(out, "I({})", n);
+                }
+                Expr::Rational(r) => {
+                    let _ = write!(out, "R({}/{})", r.numer(), r.denom());
+                }
+                Expr::Float(_, s) => {
+                    let _ = write!(out, "F({}:{})", s.len(), s);
+                }
+                Expr::Const(c) => {
+                    let _ = write!(out, "C({:?})", c);
+                }
+                Expr::Symbol(s) => {
+                    let _ = write!(out, "S({}:{})", s.len(), s);
+                }
+                Expr::Neg(a) => {
+                    out.push_str("Neg(");
+                    write_id(a, out, d);
+                    out.push(')');
+                }
+                Expr::Percent(a) => {
+                    out.push_str("Pct(");
+                    write_id(a, out, d);
+                    out.push(')');
+                }
+                Expr::Transpose(a) => {
+                    out.push_str("Tr(");
+                    write_id(a, out, d);
+                    out.push(')');
+                }
+                Expr::Div(a, b) => {
+                    out.push_str("Div(");
+                    write_id(a, out, d);
+                    out.push(',');
+                    write_id(b, out, d);
+                    out.push(')');
+                }
+                Expr::Pow(a, b) => {
+                    out.push_str("Pow(");
+                    write_id(a, out, d);
+                    out.push(',');
+                    write_id(b, out, d);
+                    out.push(')');
+                }
+                Expr::PlusMinus(a, b) => {
+                    out.push_str("PM(");
+                    write_id(a, out, d);
+                    out.push(',');
+                    write_id(b, out, d);
+                    out.push(')');
+                }
+                Expr::SetDiff(a, b) => {
+                    out.push_str("SD(");
+                    write_id(a, out, d);
+                    out.push(',');
+                    write_id(b, out, d);
+                    out.push(')');
+                }
+                Expr::Add(v) => {
+                    let _ = write!(out, "Add[{}](", v.len());
+                    for x in v {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::Mul(v) => {
+                    let _ = write!(out, "Mul[{}](", v.len());
+                    for x in v {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::Tuple(v) => {
+                    let _ = write!(out, "Tup[{}](", v.len());
+                    for x in v {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::FiniteSet(v) => {
+                    let _ = write!(out, "Set[{}](", v.len());
+                    for x in v {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::Union(v) => {
+                    let _ = write!(out, "Uni[{}](", v.len());
+                    for x in v {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::Intersection(v) => {
+                    let _ = write!(out, "Int[{}](", v.len());
+                    for x in v {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::And(v) => {
+                    let _ = write!(out, "And[{}](", v.len());
+                    for x in v {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::EmptySet => out.push_str("Empty"),
+                Expr::Interval {
+                    start,
+                    end,
+                    left_open,
+                    right_open,
+                } => {
+                    let _ = write!(out, "Iv({},{},", *left_open as u8, *right_open as u8);
+                    write_id(start, out, d);
+                    out.push(',');
+                    write_id(end, out, d);
+                    out.push(')');
+                }
+                Expr::Relation { op, lhs, rhs } => {
+                    let _ = write!(out, "Rel({:?},", op);
+                    write_id(lhs, out, d);
+                    out.push(',');
+                    write_id(rhs, out, d);
+                    out.push(')');
+                }
+                Expr::Func { kind, args } => {
+                    let _ = write!(out, "Fn({:?}[{}],", kind, args.len());
+                    for a in args {
+                        write_id(a, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::UndefinedFunc { name, args } => {
+                    let _ = write!(out, "UF({}:{}[{}],", name.len(), name, args.len());
+                    for a in args {
+                        write_id(a, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::Matrix { rows, cols, data } => {
+                    let _ = write!(out, "Mat({}x{},", rows, cols);
+                    for x in data {
+                        write_id(x, out, d);
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::Piecewise(branches) => {
+                    let _ = write!(out, "PW[{}](", branches.len());
+                    for (v, c) in branches {
+                        write_id(v, out, d);
+                        out.push(':');
+                        if let Some(cond) = c {
+                            write_id(cond, out, d);
+                        } else {
+                            out.push('_');
+                        }
+                        out.push(';');
+                    }
+                    out.push(')');
+                }
+                Expr::Sum {
+                    var,
+                    lower,
+                    upper,
+                    body,
+                } => {
+                    let _ = write!(out, "Sum({}:{},", var.len(), var);
+                    write_id(lower, out, d);
+                    out.push(',');
+                    write_id(upper, out, d);
+                    out.push(',');
+                    write_id(body, out, d);
+                    out.push(')');
+                }
+                Expr::Prod {
+                    var,
+                    lower,
+                    upper,
+                    body,
+                } => {
+                    let _ = write!(out, "Prod({}:{},", var.len(), var);
+                    write_id(lower, out, d);
+                    out.push(',');
+                    write_id(upper, out, d);
+                    out.push(',');
+                    write_id(body, out, d);
+                    out.push(')');
+                }
+                Expr::Derivative { var, order, body } => {
+                    let _ = write!(out, "Der({}:{},{},", var.len(), var, order);
+                    write_id(body, out, d);
+                    out.push(')');
+                }
+                Expr::Integral {
+                    var,
+                    lower,
+                    upper,
+                    body,
+                } => {
+                    let _ = write!(out, "Intg({:?},", var);
+                    if let Some(l) = lower {
+                        write_id(l, out, d);
+                    }
+                    out.push(',');
+                    if let Some(u) = upper {
+                        write_id(u, out, d);
+                    }
+                    out.push(',');
+                    write_id(body, out, d);
+                    out.push(')');
+                }
+                Expr::Limit {
+                    var,
+                    point,
+                    dir,
+                    body,
+                } => {
+                    let _ = write!(out, "Lim({}:{},{:?},", var.len(), var, dir);
+                    write_id(point, out, d);
+                    out.push(',');
+                    write_id(body, out, d);
+                    out.push(')');
+                }
+            }
+        }
+        let mut out = String::new();
+        write_id(self, &mut out, 0);
+        out
+    }
+
     fn collect_undef_funcs(&self, out: &mut BTreeSet<String>, full_app: bool, depth: usize) {
         if depth > 128 {
             return;
@@ -684,7 +938,7 @@ impl Expr {
         match self {
             Expr::UndefinedFunc { name, args } => {
                 if full_app {
-                    out.insert(self.to_string());
+                    out.insert(self.structural_id());
                 } else {
                     out.insert(name.clone());
                 }
@@ -1384,7 +1638,7 @@ impl Expr {
             Expr::UndefinedFunc { name, args } => {
                 let parts: Vec<String> = args
                     .iter()
-                    .map(|a| a.unwrap_undefined_funcs().to_string())
+                    .map(|a| a.unwrap_undefined_funcs().structural_id())
                     .collect();
                 Expr::Symbol(format!("\x00uf:{}({})", name, parts.join(",")))
             }

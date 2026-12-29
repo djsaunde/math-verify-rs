@@ -41,20 +41,14 @@ impl PyMathExpr {
             let b = other_expr.inner.clone();
             return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
         }
-        if other.is_instance_of::<PyInt>() && !other.is_instance_of::<PyBool>() {
-            if let Ok(bi) = py_int_to_bigint(other, cfg.budget.max_bigint_bits) {
+        // Share exact conversion logic with `verify()` (handles `Decimal`, `Fraction`, `bool`, `int` subclasses)
+        match py_single_to_parsed_item(other, &cfg.budget) {
+            Ok(ParsedItem::Expr(b)) => {
                 let a = self.inner.clone();
-                let b = Expr::Int(bi);
-                return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
+                py.allow_threads(|| expr_eq(&a, &b, &cfg, 0))
             }
-            return false;
+            _ => false,
         }
-        if let Ok(f) = other.extract::<f64>() {
-            let a = self.inner.clone();
-            let b = Expr::Float(f, format!("{}", f));
-            return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
-        }
-        false
     }
 }
 
@@ -315,9 +309,11 @@ fn parsed_item_to_py(py: Python<'_>, item: ParsedItem) -> PyResult<PyObject> {
 
 fn py_to_parsed_items(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> PyResult<Vec<ParsedItem>> {
     if let Ok(list) = obj.downcast::<PyList>() {
-        let mut out = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            out.push(py_single_to_parsed_item(&item, budget)?);
+        // Snapshot element references before invoking any user `__str__` that could mutate `list`!
+        let snapshot: Vec<Bound<'_, PyAny>> = list.iter().collect();
+        let mut out = Vec::with_capacity(snapshot.len());
+        for item in &snapshot {
+            out.push(py_single_to_parsed_item(item, budget)?);
         }
         return Ok(out);
     }
@@ -351,10 +347,14 @@ fn py_single_to_parsed_item(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> Py
     if let Ok(expr) = obj.extract::<PyRef<'_, PyMathExpr>>() {
         return Ok(ParsedItem::Expr(expr.inner.clone()));
     }
+    if obj.is_instance_of::<PyBool>() {
+        // Consistent boolean handling across `verify()` and `MathExpr.__eq__`: never coerce `True` to `1`
+        return Ok(ParsedItem::Str(obj.str()?.to_string()));
+    }
     if let Ok(s) = obj.extract::<String>() {
         return Ok(ParsedItem::Str(s));
     }
-    if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
+    if obj.is_instance_of::<PyInt>() {
         let bi = py_int_to_bigint(obj, budget.max_bigint_bits)?;
         return Ok(ParsedItem::Expr(Expr::Int(bi)));
     }
@@ -425,7 +425,17 @@ fn parse(
     let em = parse_extraction_mode(extraction_mode)?;
     let budget = BudgetConfig::default();
 
-    let items = py.allow_threads(|| extract_and_parse(pred, &targets, fb, em, &budget));
+    let items = match py.allow_threads(|| {
+        crate::extractor::extract_and_parse_with_deadline(pred, &targets, fb, em, &budget, deadline)
+    }) {
+        Ok(v) => v,
+        Err(()) => {
+            if raise_on_error {
+                return Err(TimeoutException::new_err("parsing timed out"));
+            }
+            return Ok(Vec::new());
+        }
+    };
     if let Some(dl) = deadline {
         if Instant::now() >= dl {
             if raise_on_error {

@@ -445,3 +445,123 @@ fn test_astra_round5_regressions() {
     assert_ne!(simplify_basic(zero_times_lim.clone(), &bcfg), Expr::Const(MathConst::NaN));
     assert!(expr_eq(&Expr::int(0), &zero_times_lim, &vcfg, 0));
 }
+
+#[test]
+fn test_astra_round6_regressions() {
+    use crate::ast::{Expr, FuncKind, LimitDir, MathConst, RelOp};
+    use crate::normalizer::extract_boxed_content;
+    use crate::config::BoxedMode;
+    use crate::numeric::eval_exact_rational;
+    use crate::parser::{parse_latex_expr, parse_plain_expr};
+    use crate::simplify::simplify_basic;
+    use crate::verifier::expr_eq;
+
+    let bcfg = BudgetConfig::default();
+    let vcfg = VerifyConfig::default();
+
+    // Pass A P0-01..05 & P1-01: linear time on pathological scanner inputs
+    let t0 = std::time::Instant::now();
+    let s_boxed = r"\boxed{1}".repeat(2000);
+    let _ = extract_boxed_content(&s_boxed, BoxedMode::All);
+    let _ = crate::lexer::tokenize(&r"\text{".repeat(2000), &bcfg, false);
+    assert!(t0.elapsed().as_millis() < 200);
+
+    // Pass A P1-02: AST node & depth budgets enforced on chained relations and left-nested `/`
+    let small_nodes = BudgetConfig { max_ast_nodes: 5, ..bcfg };
+    assert!(parse_latex_expr("0<x<1", &small_nodes).is_err());
+    let deep_div = format!("1{}", "/1".repeat(100));
+    assert!(parse_latex_expr(&deep_div, &bcfg).is_err());
+
+    // Pass A P0-16, P0-17, P0-18, P1-03: max(1,200), x^2_1, \int_0^1 1+x dx, (1,2];(3,4]
+    assert_eq!(
+        simplify_basic(parse_plain_expr("max(1,200)", &bcfg).unwrap(), &bcfg),
+        Expr::Func { kind: FuncKind::Max, args: vec![Expr::int(1), Expr::int(200)] }
+    );
+    assert_eq!(
+        parse_latex_expr("x^2_1", &bcfg).unwrap(),
+        parse_latex_expr("x_1^2", &bcfg).unwrap()
+    );
+    let int_add = parse_latex_expr(r"\int_0^1 1+x\,dx", &bcfg).unwrap();
+    assert!(expr_eq(&Expr::Rational(num_rational::BigRational::new(3.into(), 2.into())), &int_add, &vcfg, 0));
+    assert!(parse_latex_expr("(1,2];(3,4]", &bcfg).is_ok());
+
+    // Pass B P0-01, P0-02, P0-03, P0-04, P0-05: equation/chain & undefined-op soundness
+    let x_eq_y = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::Symbol("y".into())) };
+    let y_eq_2 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("y".into())), rhs: Box::new(Expr::int(2)) };
+    let x_eq_2 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::int(2)) };
+    assert!(!expr_eq(&Expr::And(vec![x_eq_y, y_eq_2]), &x_eq_2, &vcfg, 0));
+
+    let x_plus_1 = Expr::Add(vec![Expr::Symbol("x".into()), Expr::int(1)]);
+    let x_eq_xp1 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(x_plus_1.clone()) };
+    let xp1_eq_0 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(x_plus_1.clone()), rhs: Box::new(Expr::int(0)) };
+    assert!(!expr_eq(&Expr::int(0), &Expr::And(vec![x_eq_xp1.clone(), xp1_eq_0]), &vcfg, 0));
+    assert!(!expr_eq(&x_plus_1, &x_eq_xp1, &vcfg, 0));
+
+    let huge_eq = Expr::Relation {
+        op: RelOp::Eq,
+        lhs: Box::new(Expr::Pow(Box::new(Expr::int(2)), Box::new(Expr::int(4096)))),
+        rhs: Box::new(Expr::int(1)),
+    };
+    assert!(!expr_eq(&Expr::int(1), &huge_eq, &vcfg, 0));
+
+    let abs_neg = Expr::Relation {
+        op: RelOp::Eq,
+        lhs: Box::new(Expr::Func { kind: FuncKind::Abs, args: vec![Expr::Symbol("x".into())] }),
+        rhs: Box::new(Expr::int(-1)),
+    };
+    assert!(!expr_eq(&abs_neg, &Expr::int(-1), &vcfg, 0));
+    assert!(!expr_eq(&Expr::FiniteSet(vec![Expr::int(-1)]), &Expr::FiniteSet(vec![abs_neg]), &vcfg, 0));
+
+    let div0 = Expr::Div(Box::new(Expr::int(1)), Box::new(Expr::int(0)));
+    let mat_div0 = Expr::Matrix { rows: 1, cols: 1, data: vec![div0.clone()] };
+    assert!(!expr_eq(&mat_div0, &mat_div0, &vcfg, 0));
+    let ln_div0 = Expr::Func { kind: FuncKind::Ln, args: vec![div0] };
+    assert!(!expr_eq(&ln_div0, &ln_div0, &vcfg, 0));
+
+    // Pass B P0-12: structural undefined_func_apps avoids Display collisions
+    let set_x = Expr::FiniteSet(vec![Expr::Symbol("x".into())]);
+    let set_1 = Expr::FiniteSet(vec![Expr::int(1)]);
+    let set_2 = Expr::FiniteSet(vec![Expr::int(2)]);
+    let arg_a = Expr::Intersection(vec![Expr::Union(vec![set_x.clone(), set_1.clone()]), set_2.clone()]);
+    let arg_b = Expr::Union(vec![set_x, Expr::Intersection(vec![set_1, set_2])]);
+    let fa_eq_0 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::UndefinedFunc { name: "f".into(), args: vec![arg_a] }), rhs: Box::new(Expr::int(0)) };
+    let fb_eq_0 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::UndefinedFunc { name: "f".into(), args: vec![arg_b] }), rhs: Box::new(Expr::int(0)) };
+    assert!(!expr_eq(&fa_eq_0, &fb_eq_0, &vcfg, 0));
+
+    // Pass B P0-30: limit budget exhaustion must NOT turn finite limit into infinity!
+    let finite_peak = Expr::Limit {
+        var: "x".into(),
+        point: Box::new(Expr::int(0)),
+        dir: LimitDir::Plus,
+        body: Box::new(Expr::Div(
+            Box::new(Expr::int(1)),
+            Box::new(Expr::Add(vec![
+                Expr::Pow(Box::new(Expr::Symbol("x".into())), Box::new(Expr::int(2))),
+                Expr::Float(1e-20, "1e-20".into()),
+            ])),
+        )),
+    };
+    for steps in [1usize, 5, 20, 50, 120, 180, 220, 300] {
+        let cfg_b = VerifyConfig { budget: BudgetConfig { max_eval_steps: steps, ..bcfg }, ..vcfg };
+        assert!(!expr_eq(&Expr::Const(MathConst::Infinity), &finite_peak, &cfg_b, 0));
+    }
+
+    // Pass B P0-32, P0-34, P0-35, P0-37, P0-44
+    let mat_a = Expr::Matrix { rows: 2, cols: 2, data: vec![Expr::int(1), Expr::int(1), Expr::int(0), Expr::int(0)] };
+    let mat_b = Expr::Matrix { rows: 2, cols: 2, data: vec![Expr::int(1), Expr::int(0), Expr::int(0), Expr::int(0)] };
+    let half_a = Expr::Div(Box::new(mat_a), Box::new(Expr::int(2)));
+    assert!(!expr_eq(&Expr::Mul(vec![half_a.clone(), mat_b.clone()]), &Expr::Mul(vec![mat_b, half_a]), &vcfg, 0));
+    assert_eq!(simplify_basic(Expr::Mul(vec![Expr::int(0), Expr::Pow(Box::new(Expr::int(0)), Box::new(Expr::int(-1)))]), &bcfg), Expr::Const(MathConst::NaN));
+    let pi_iv = Expr::Interval {
+        start: Box::new(Expr::Const(MathConst::Pi)),
+        end: Box::new(Expr::Add(vec![Expr::Const(MathConst::Pi), Expr::Div(Box::new(Expr::int(1)), Box::new(Expr::Pow(Box::new(Expr::int(10)), Box::new(Expr::int(20)))))])),
+        left_open: false,
+        right_open: true,
+    };
+    assert!(!expr_eq(&pi_iv, &Expr::EmptySet, &vcfg, 0));
+    let iv_10 = Expr::Interval { start: Box::new(Expr::int(-10)), end: Box::new(Expr::int(10)), left_open: false, right_open: false };
+    let f0 = Expr::UndefinedFunc { name: "f".into(), args: vec![Expr::int(0)] };
+    assert!(!expr_eq(&Expr::Union(vec![iv_10.clone(), Expr::FiniteSet(vec![f0])]), &iv_10, &vcfg, 0));
+    let max_depth_cfg = BudgetConfig { max_depth: usize::MAX, ..bcfg };
+    assert_eq!(eval_exact_rational(&Expr::int(1), &max_depth_cfg, usize::MAX), None);
+}

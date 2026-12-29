@@ -18,6 +18,8 @@ struct Parser<'a> {
     bound_vars: Vec<String>,
     in_abs_pipes: usize,
     in_limit_point: bool,
+    in_trig_arg: bool,
+    in_script_arg: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -32,6 +34,24 @@ impl<'a> Parser<'a> {
             bound_vars: Vec::new(),
             in_abs_pipes: 0,
             in_limit_point: false,
+            in_trig_arg: false,
+            in_script_arg: false,
+        }
+    }
+
+    fn apply_degree_marker(&mut self, base: Expr) -> Result<Expr, ParseError> {
+        if self.in_trig_arg {
+            self.bump_node()?;
+            self.bump_node()?;
+            Ok(Expr::Mul(vec![
+                base,
+                Expr::Div(
+                    Box::new(Expr::Const(MathConst::Pi)),
+                    Box::new(Expr::int(180)),
+                ),
+            ]))
+        } else {
+            Ok(base)
         }
     }
 
@@ -145,18 +165,17 @@ impl<'a> Parser<'a> {
     }
 
     fn has_top_level_token(&self, target: &Token) -> bool {
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
+        // Track compatible interval delimiters `(`/`)`/`[`/`]` on a shared counter
+        // so half-open intervals `(1,2];(3,4]` return to depth 0 before `;`!
+        let mut group = 0i32;
         let mut brace = 0i32;
         for t in &self.tokens[self.pos..] {
             match t {
-                Token::LParen => paren += 1,
-                Token::RParen => paren -= 1,
-                Token::LBracket => bracket += 1,
-                Token::RBracket => bracket -= 1,
+                Token::LParen | Token::LBracket => group += 1,
+                Token::RParen | Token::RBracket => group -= 1,
                 Token::LBrace | Token::LSetBrace => brace += 1,
                 Token::RBrace | Token::RSetBrace => brace -= 1,
-                x if x == target && paren == 0 && bracket == 0 && brace == 0 => return true,
+                x if x == target && group == 0 && brace == 0 => return true,
                 _ => {}
             }
         }
@@ -240,8 +259,17 @@ impl<'a> Parser<'a> {
         }
 
         let mut rels = Vec::with_capacity(ops.len());
+        // Charge enclosing `And` + each cloned shared middle operand against `max_ast_nodes`!
+        self.bump_node()?;
         for idx in 0..ops.len() {
             self.bump_node()?;
+            if idx > 0 {
+                let extra = expr_ast_nodes(&terms[idx]);
+                self.nodes = self.nodes.saturating_add(extra);
+                if self.nodes > self.budget.max_ast_nodes {
+                    return Err(ParseError::BudgetExceeded("max_ast_nodes"));
+                }
+            }
             rels.push(Expr::Relation {
                 op: ops[idx].0,
                 lhs: Box::new(terms[idx].clone()),
@@ -298,7 +326,13 @@ impl<'a> Parser<'a> {
     fn parse_ratio(&mut self) -> Result<Expr, ParseError> {
         self.enter()?;
         let mut left = self.parse_add()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::Colon)) {
+            chain += 1;
+            if self.depth + chain > self.budget.max_depth {
+                self.leave();
+                return Err(ParseError::BudgetExceeded("max_depth"));
+            }
             self.next();
             let right = self.parse_add()?;
             self.bump_node()?;
@@ -343,6 +377,7 @@ impl<'a> Parser<'a> {
     fn parse_mul(&mut self) -> Result<Expr, ParseError> {
         self.enter()?;
         let mut left = self.parse_unary()?;
+        let mut nested_chain = 0usize;
         loop {
             match self.peek() {
                 Some(Token::Star) => {
@@ -352,12 +387,22 @@ impl<'a> Parser<'a> {
                     left = push_mul(left, right);
                 }
                 Some(Token::Slash) => {
+                    nested_chain += 1;
+                    if self.depth + nested_chain > self.budget.max_depth {
+                        self.leave();
+                        return Err(ParseError::BudgetExceeded("max_depth"));
+                    }
                     self.next();
                     let right = self.parse_unary()?;
                     self.bump_node()?;
                     left = Expr::Div(Box::new(left), Box::new(right));
                 }
                 Some(Token::Cmd(c)) if c == "mod" || c == "bmod" || c == "pmod" => {
+                    nested_chain += 1;
+                    if self.depth + nested_chain > self.budget.max_depth {
+                        self.leave();
+                        return Err(ParseError::BudgetExceeded("max_depth"));
+                    }
                     self.next();
                     let right = self.parse_unary()?;
                     self.bump_node()?;
@@ -453,16 +498,18 @@ impl<'a> Parser<'a> {
             if is_caret {
                 if matches!(self.peek(), Some(Token::Degree)) {
                     self.next();
+                    let deg = self.apply_degree_marker(base)?;
                     self.leave();
-                    return Ok(base);
+                    return Ok(deg);
                 }
                 if matches!(self.peek(), Some(Token::LBrace))
                     && matches!(self.peek_at(1), Some(Token::Degree))
                     && matches!(self.peek_at(2), Some(Token::RBrace))
                 {
                     self.pos += 3;
+                    let deg = self.apply_degree_marker(base)?;
                     self.leave();
-                    return Ok(base);
+                    return Ok(deg);
                 }
             }
 
@@ -471,6 +518,15 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_unary()?
             };
+            // Handle superscript-before-subscript `x^2_1` -> `(x_1)^2`
+            if is_caret && matches!(self.peek(), Some(Token::Underscore)) {
+                if let Expr::Symbol(ref sym) = base {
+                    let sym_owned = sym.clone();
+                    self.next();
+                    let sub = self.parse_script_arg()?;
+                    base = Expr::Symbol(format!("{}_{}", sym_owned, sub));
+                }
+            }
             self.bump_node()?;
             // Recognize matrix transpose `A^T` / `A^\top` when base is a matrix
             let is_transpose_exp = matches!(&exp, Expr::Symbol(s) if s == "T" || s == "top");
@@ -506,7 +562,9 @@ impl<'a> Parser<'a> {
                     self.bump_node()?;
                     base = Expr::Percent(Box::new(base));
                 }
-                Some(Token::Degree) => {}
+                Some(Token::Degree) => {
+                    base = self.apply_degree_marker(base)?;
+                }
                 _ => {}
             }
         }
@@ -544,6 +602,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::Degree) => {
                     self.next();
+                    expr = self.apply_degree_marker(expr)?;
                 }
                 _ => break,
             }
@@ -551,29 +610,39 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    /// Parse a single subscript/superscript argument without greedily consuming a following `^`
-    /// (so `\int_0^1` and `\int_0^{\infty}` parse lower=`0`, upper=`1`/`oo` cleanly).
+    /// Parse a single subscript/superscript argument without greedily consuming a following `^` or `_`
+    /// (so `\int_0^1`, `\int^1_0`, and `x^2_1` parse cleanly).
     fn parse_script_arg(&mut self) -> Result<Expr, ParseError> {
         if matches!(self.peek(), Some(Token::LBrace)) {
             self.next();
-            let expr = self.parse_add()?;
+            let prev = self.in_script_arg;
+            self.in_script_arg = false;
+            let expr = self.parse_add();
+            self.in_script_arg = prev;
+            let expr = expr?;
             if matches!(self.peek(), Some(Token::RBrace)) {
                 self.next();
             }
             Ok(expr)
-        } else if matches!(self.peek(), Some(Token::Minus)) {
-            self.next();
-            let inner = self.parse_primary()?;
-            if matches!(inner, Expr::Const(MathConst::Infinity)) {
-                Ok(Expr::Const(MathConst::NegInfinity))
-            } else {
-                Ok(Expr::Neg(Box::new(inner)))
-            }
-        } else if matches!(self.peek(), Some(Token::Plus)) {
-            self.next();
-            self.parse_primary()
         } else {
-            self.parse_primary()
+            let prev = self.in_script_arg;
+            self.in_script_arg = true;
+            let res = if matches!(self.peek(), Some(Token::Minus)) {
+                self.next();
+                let inner = self.parse_primary()?;
+                if matches!(inner, Expr::Const(MathConst::Infinity)) {
+                    Ok(Expr::Const(MathConst::NegInfinity))
+                } else {
+                    Ok(Expr::Neg(Box::new(inner)))
+                }
+            } else if matches!(self.peek(), Some(Token::Plus)) {
+                self.next();
+                self.parse_primary()
+            } else {
+                self.parse_primary()
+            };
+            self.in_script_arg = prev;
+            res
         }
     }
 
@@ -604,8 +673,8 @@ impl<'a> Parser<'a> {
         match tok {
             Token::Number(s) => {
                 self.next();
-                // Check for base notation like `204_5` or `1112112_3`
-                if matches!(self.peek(), Some(Token::Underscore)) {
+                // Check for base notation like `204_5` or `1112112_3` (not inside unbraced script args like `x^2_1`!)
+                if !self.in_script_arg && matches!(self.peek(), Some(Token::Underscore)) {
                     self.next();
                     let base_expr = self.parse_script_arg()?;
                     let base_str = base_expr.to_string();
@@ -928,8 +997,107 @@ impl<'a> Parser<'a> {
                         _ => break,
                     }
                 }
-                let raw_body = self.parse_mul()?;
-                let (body, var) = split_integral_differential(raw_body);
+                // Scan ahead at nesting depth 0 for an additive integrand terminated by `dx` (`\int_0^1 1+x\,dx`)
+                let mut diff_match: Option<(usize, usize, String)> = None;
+                let mut saw_add_sub = false;
+                let mut gdepth = 0i32;
+                let mut bdepth = 0i32;
+                let mut k = self.pos;
+                while k < self.tokens.len() {
+                    match &self.tokens[k] {
+                        Token::LParen | Token::LBracket => gdepth += 1,
+                        Token::RParen | Token::RBracket => {
+                            if gdepth == 0 {
+                                break;
+                            }
+                            gdepth -= 1;
+                        }
+                        Token::LBrace | Token::LSetBrace => bdepth += 1,
+                        Token::RBrace | Token::RSetBrace => {
+                            if bdepth == 0 {
+                                break;
+                            }
+                            bdepth -= 1;
+                        }
+                        Token::Eq
+                        | Token::Ne
+                        | Token::Lt
+                        | Token::Le
+                        | Token::Gt
+                        | Token::Ge
+                        | Token::Comma
+                        | Token::Semicolon
+                        | Token::EndEnv(_)
+                        | Token::RowSep
+                        | Token::ColSep
+                            if gdepth == 0 && bdepth == 0 =>
+                        {
+                            break;
+                        }
+                        Token::Cmd(c) if c == "int" && gdepth == 0 && bdepth == 0 => break,
+                        Token::Plus | Token::Minus if gdepth == 0 && bdepth == 0 && k > self.pos => {
+                            saw_add_sub = true;
+                        }
+                        Token::Ident(s) if gdepth == 0 && bdepth == 0 && s == "d" => {
+                            if let Some(next_tok) = self.tokens.get(k + 1) {
+                                let v_opt = match next_tok {
+                                    Token::Ident(v) if v.len() == 1 => Some(v.clone()),
+                                    Token::Cmd(c) if is_known_latex_symbol_cmd(c) => {
+                                        Some(c.clone())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(v) = v_opt {
+                                    diff_match = Some((k, k + 2, v));
+                                    break;
+                                }
+                            }
+                        }
+                        Token::Ident(s)
+                            if gdepth == 0
+                                && bdepth == 0
+                                && matches!(
+                                    s.as_str(),
+                                    "dx" | "dt" | "du" | "dy" | "dz" | "ds" | "dr"
+                                ) =>
+                        {
+                            diff_match = Some((k, k + 1, s[1..].to_string()));
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+
+                let (body, var) = if saw_add_sub {
+                    if let Some((diff_idx, diff_end, v)) = diff_match {
+                        if diff_idx > self.pos {
+                            let sub_slice = &self.tokens[self.pos..diff_idx];
+                            let mut sub = Parser::new(sub_slice, self.budget, self.treat_as_complex);
+                            sub.depth = self.depth + 1;
+                            sub.nodes = self.nodes;
+                            sub.bound_vars = self.bound_vars.clone();
+                            if let Ok(b) = sub.parse_add() {
+                                if sub.pos == sub_slice.len() {
+                                    self.nodes = sub.nodes;
+                                    self.pos = diff_end;
+                                    self.bump_node()?;
+                                    return Ok(Expr::Integral {
+                                        var: Some(v),
+                                        lower,
+                                        upper,
+                                        body: Box::new(b),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let raw_body = self.parse_mul()?;
+                    split_integral_differential(raw_body)
+                } else {
+                    let raw_body = self.parse_mul()?;
+                    split_integral_differential(raw_body)
+                };
                 self.bump_node()?;
                 Ok(Expr::Integral {
                     var,
@@ -1061,15 +1229,30 @@ impl<'a> Parser<'a> {
                         _ => (kind, power_opt),
                     };
 
-                    let args = if matches!(
+                    let is_trig = matches!(
+                        final_kind,
+                        FuncKind::Sin
+                            | FuncKind::Cos
+                            | FuncKind::Tan
+                            | FuncKind::Cot
+                            | FuncKind::Sec
+                            | FuncKind::Csc
+                    );
+                    let prev_trig = self.in_trig_arg;
+                    if is_trig {
+                        self.in_trig_arg = true;
+                    }
+                    let args_res = if matches!(
                         final_kind,
                         FuncKind::Gcd | FuncKind::Lcm | FuncKind::Max | FuncKind::Min
                     ) && matches!(self.peek(), Some(Token::LParen))
                     {
-                        self.parse_paren_arg_list()?
+                        self.parse_paren_arg_list()
                     } else {
-                        vec![self.parse_func_arg()?]
+                        self.parse_func_arg().map(|a| vec![a])
                     };
+                    self.in_trig_arg = prev_trig;
+                    let args = args_res?;
 
                     self.bump_node()?;
                     let mut call = Expr::Func {
@@ -1431,11 +1614,15 @@ impl<'a> Parser<'a> {
                 }
             }
             let mut items = Vec::new();
+            let mut has_continuation = false;
             for row in row_slices {
                 if row.is_empty() {
                     continue;
                 }
                 let starts_with_eq = matches!(row.first(), Some(Token::Eq));
+                if starts_with_eq {
+                    has_continuation = true;
+                }
                 let sub_slice = if starts_with_eq { &row[1..] } else { &row[..] };
                 if sub_slice.is_empty() {
                     continue;
@@ -1470,6 +1657,14 @@ impl<'a> Parser<'a> {
             }
             if items.is_empty() {
                 return Err(ParseError::InvalidSyntax(format!("empty env {}", env)));
+            }
+            // Preserve independent equations (`x=1 \\ y=2`) as a conjunction;
+            // collapse multi-step continuations (`x = 2+3 \\ = 5`) to their final row.
+            if !has_continuation
+                && items.len() >= 2
+                && items.iter().all(|e| matches!(e, Expr::Relation { .. }))
+            {
+                return Ok(Expr::And(items));
             }
             return Ok(items.pop().unwrap());
         }
@@ -1793,6 +1988,7 @@ fn cmd_to_func_kind(cmd: &str) -> Option<FuncKind> {
         "Re" => Some(FuncKind::Re),
         "Im" => Some(FuncKind::Im),
         "arg" => Some(FuncKind::Arg),
+        "conjugate" | "conj" => Some(FuncKind::Conjugate),
         "det" => Some(FuncKind::Det),
         "tr" => Some(FuncKind::Trace),
         "rank" => Some(FuncKind::Rank),
@@ -1814,6 +2010,82 @@ fn invert_trig_func(kind: FuncKind) -> Option<FuncKind> {
         FuncKind::Tanh => Some(FuncKind::Atanh),
         _ => None,
     }
+}
+
+fn expr_ast_nodes(expr: &Expr) -> usize {
+    fn walk(e: &Expr, depth: usize, acc: &mut usize) {
+        if depth > 64 || *acc > 10_000 {
+            return;
+        }
+        *acc += 1;
+        match e {
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => walk(a, depth + 1, acc),
+            Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) | Expr::SetDiff(a, b) => {
+                walk(a, depth + 1, acc);
+                walk(b, depth + 1, acc);
+            }
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::Union(v)
+            | Expr::Intersection(v)
+            | Expr::And(v) => {
+                for x in v {
+                    walk(x, depth + 1, acc);
+                }
+            }
+            Expr::Interval { start, end, .. } => {
+                walk(start, depth + 1, acc);
+                walk(end, depth + 1, acc);
+            }
+            Expr::Relation { lhs, rhs, .. } => {
+                walk(lhs, depth + 1, acc);
+                walk(rhs, depth + 1, acc);
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                for a in args {
+                    walk(a, depth + 1, acc);
+                }
+            }
+            Expr::Matrix { data, .. } => {
+                for x in data {
+                    walk(x, depth + 1, acc);
+                }
+            }
+            Expr::Piecewise(branches) => {
+                for (v, c) in branches {
+                    walk(v, depth + 1, acc);
+                    if let Some(cond) = c {
+                        walk(cond, depth + 1, acc);
+                    }
+                }
+            }
+            Expr::Sum { lower, upper, body, .. } | Expr::Prod { lower, upper, body, .. } => {
+                walk(lower, depth + 1, acc);
+                walk(upper, depth + 1, acc);
+                walk(body, depth + 1, acc);
+            }
+            Expr::Derivative { body, .. } => walk(body, depth + 1, acc),
+            Expr::Integral { lower, upper, body, .. } => {
+                if let Some(l) = lower {
+                    walk(l, depth + 1, acc);
+                }
+                if let Some(u) = upper {
+                    walk(u, depth + 1, acc);
+                }
+                walk(body, depth + 1, acc);
+            }
+            Expr::Limit { point, body, .. } => {
+                walk(point, depth + 1, acc);
+                walk(body, depth + 1, acc);
+            }
+            _ => {}
+        }
+    }
+    let mut acc = 0;
+    walk(expr, 0, &mut acc);
+    acc
 }
 
 fn parse_number_literal(s: &str, budget: &BudgetConfig) -> Result<Expr, ParseError> {

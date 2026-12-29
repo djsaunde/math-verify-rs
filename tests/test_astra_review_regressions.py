@@ -523,5 +523,83 @@ def test_astra_round5_regressions():
     assert V("0", r"0\cdot\lim_{t\to\infty}t") is False
 
 
+def test_astra_round6_regressions():
+    from decimal import Decimal
+    from math_verify_rs import StringExtractionConfig
+
+    # Pass A P0-01..05: linear time on pathological scanner inputs
+    t0 = time.perf_counter()
+    _ = parse(r"\(" * 5000)
+    _ = parse(r"\boxed{" * 5000)
+    _ = parse("$" + "x" * 2000 + r"\begin{matrix}" + "\n" * 2000 + "$")
+    _ = parse("####\n" + "$1$ " * 500 + " " * 2000)
+    assert (time.perf_counter() - t0) < 0.5
+
+    # Pass A P0-06: degree notation inside trig functions vs standalone degrees
+    assert V(r"\sin(30^\circ)", r"\frac{1}{2}") is True
+    assert V(r"\cos(60^\circ)", r"\frac{1}{2}") is True
+    assert V(r"30^\circ", "30") is True
+
+    # Pass A P0-07..12: separated minus, plain ops, space thousands, decimal commas, boxed percent, dedup percent
+    assert verify(L("-42"), parse("Final answer is - 42")) is True
+    assert verify(L("6"), parse("2·3")) is True
+    assert verify(L("120"), parse("5!")) is True
+    assert verify(L("50%"), parse(r"50\%")) is True
+    assert verify(L("1239"), parse("1 234 + 5")) is True
+    assert verify(L("3.5"), parse("1+2,5")) is True
+    assert verify(L("50%"), parse(r"$\boxed{50}\%$")) is True
+    assert verify(L("0.5"), parse(r"$\boxed{50}\%$")) is True
+    assert verify(L("0.5"), parse(r"$50\%$ percent")) is True
+    assert verify(L("0.005"), parse(r"$50\%$ percent")) is False
+
+    # Pass A P0-13..20 & P1-04: bold vars, conjugate, unicode division slash, aligned equations, incomplete connected, choices
+    assert verify(L("2A"), parse(r"$2\mathbf{A}$")) is True
+    assert verify(L("2"), parse(r"$2\mathbf{A}$")) is False
+    assert verify(L("-i"), parse(r"$\overline{i}$")) is True
+    assert verify(L("i"), parse(r"$\overline{i}$")) is False
+    assert verify(L("3"), parse("$6∕2$")) is True
+    assert verify(L("12"), parse("$6∕2$")) is False
+    assert parse(r"$1$ and $\zzz$", [LatexExtractionConfig()], fallback_mode="no_fallback") == []
+    assert V(r"\begin{aligned}x&=1\\y&=2\end{aligned}", "y=2") is False
+    assert parse("choice A B", [StringExtractionConfig()], fallback_mode="no_fallback") == ["b"]
+
+    # Pass A P0-21, P1-05, P1-06: Decimal precision, bool consistency, nested list mutation snapshot
+    expr_2p53 = L("9007199254740992")[0]
+    dec_plus1 = Decimal("9007199254740993")
+    assert (expr_2p53 == dec_plus1) is False
+    assert verify(expr_2p53, dec_plus1) is False
+    expr_one = L("1")[0]
+    assert (expr_one == True) is False  # noqa: E712
+    assert verify(expr_one, True) is False
+
+    row = []
+
+    class Mutator:
+        def __str__(self):
+            row.clear()
+            return "0"
+
+    row.extend([Mutator(), 7])
+    assert verify_batch([row], [7]) == [True]
+
+    # Pass B P0-06, P0-11, P0-13..18, P0-36: probing ranges, percent bounds, complex branches, exact floor/sign, piecewise
+    assert V(r"\max(0, x-16)", "0") is False
+    assert V(r"\max(6, f(x))", "6") is False
+    assert V(r"x \le 28\%", r"x \le 28") is False
+    assert V(r"x \le 28\%", r"x \le 0.28") is True
+    assert V(r"2\cdot(\exp(2\pi i))^{1/2}", "-2") is False
+    assert V(r"2\cdot(\exp(2\pi i))^{1/2}", "2") is True
+    assert V(r"\cbrt{-1 + 10^{-15} i}", "-1") is False
+    assert V(r"\arg(0)", "0") is False
+    assert V(r"\text{sign}(\exp(-800))", "0") is False
+    assert V(r"\text{sign}(\exp(-800))", "1") is True
+    assert V(r"\lfloor 29\% \cdot 100 \rfloor", "28") is False
+    assert V(r"\lfloor 29\% \cdot 100 \rfloor", "29") is True
+    pw1 = r"\begin{cases}1 & x \le \pi \\ 2 & x > \pi - 10^{-20}\end{cases}"
+    pw2 = r"\begin{cases}2 & x > \pi - 10^{-20} \\ 1 & x \le \pi\end{cases}"
+    assert V(pw1, pw2) is False
+
+
+
 
 

@@ -163,8 +163,9 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                 }
             }
 
-            // Cancel exact opposite pairs `(t, -t)` for total, domain-safe terms (O(n log n))
-            if rest.len() >= 2 {
+            // Cancel exact opposite pairs `(t, -t)` for total, domain-safe terms (O(n log n), budgeted!)
+            if *steps < budget.max_rewrite_steps && rest.len() >= 2 {
+                *steps = steps.saturating_add(rest.len());
                 rest.sort_by(|a, b| {
                     let (ba, sa) = match a {
                         Expr::Neg(inner) => (inner.as_ref(), 0u8),
@@ -383,6 +384,10 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             if let Expr::Int(ref e) = b {
                 if e.is_one() {
                     return a;
+                }
+                if a.is_zero() && *e < BigInt::zero() {
+                    // `0^(-k)` is undefined / ComplexInfinity — never let `0 * 0^(-1)` annihilate to `0`!
+                    return Expr::Const(MathConst::ComplexInfinity);
                 }
                 if e.is_zero()
                     && !a.is_zero()
@@ -630,6 +635,9 @@ fn add_matrices(
         _ => return None,
     };
     for term in &terms[1..] {
+        if *steps >= budget.max_rewrite_steps {
+            return None;
+        }
         match term {
             Expr::Matrix {
                 rows: r,
@@ -637,6 +645,9 @@ fn add_matrices(
                 data,
             } if *r == rows && *c == cols && r.checked_mul(*c) == Some(data.len()) => {
                 for (a, b) in acc.iter_mut().zip(data.iter()) {
+                    if *steps >= budget.max_rewrite_steps {
+                        return None;
+                    }
                     *a = simplify_inner(Expr::Add(vec![a.clone(), b.clone()]), budget, d, steps);
                 }
             }
@@ -686,12 +697,12 @@ fn mul_with_matrices(
                     return None;
                 }
                 if r1 == 0 || c2 == 0 {
-                    return Some(Expr::Matrix {
+                    Expr::Matrix {
                         rows: r1,
                         cols: c2,
                         data: Vec::new(),
-                    });
-                }
+                    }
+                } else {
                 // Guard against exponential symbolic AST blowup across chained matrix products (P0-08)
                 let est_nodes: usize = d1
                     .iter()
@@ -734,6 +745,7 @@ fn mul_with_matrices(
                     rows: r1,
                     cols: c2,
                     data: out,
+                }
                 }
             }
             (
@@ -1124,6 +1136,43 @@ impl Endpoint {
             }
         }
     }
+
+    /// Conservative ordering: exact for `Exact`/`Inf`, but returns `None` when an `Approx`
+    /// endpoint lies within the f64 uncertainty band of another endpoint (so `[π, π+1e-20)`
+    /// is never collapsed to `EmptySet` and overlapping piecewise branches are never reordered!).
+    fn cmp_conservative(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Endpoint::Exact(_), Endpoint::Exact(_))
+            | (Endpoint::NegInf, _)
+            | (_, Endpoint::NegInf)
+            | (Endpoint::PosInf, _)
+            | (_, Endpoint::PosInf) => self.cmp_exact(other),
+            _ => {
+                let fa = match self {
+                    Endpoint::Approx(f) => *f,
+                    Endpoint::Exact(r) => r.to_f64()?,
+                    _ => unreachable!(),
+                };
+                let fb = match other {
+                    Endpoint::Approx(f) => *f,
+                    Endpoint::Exact(r) => r.to_f64()?,
+                    _ => unreachable!(),
+                };
+                if !fa.is_finite() || !fb.is_finite() {
+                    return None;
+                }
+                let margin = 1e-11 * (1.0 + fa.abs().max(fb.abs()));
+                if fa > fb + margin {
+                    Some(Ordering::Greater)
+                } else if fa + margin < fb {
+                    Some(Ordering::Less)
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 fn f64_to_exact_rational(f: f64) -> Option<BigRational> {
@@ -1184,10 +1233,11 @@ impl NumInterval {
     }
 
     fn is_empty(&self) -> bool {
-        match self.start.cmp_exact(&self.end) {
+        match self.start.cmp_conservative(&self.end) {
             Some(std::cmp::Ordering::Greater) => true,
             Some(std::cmp::Ordering::Equal) => self.left_open || self.right_open,
-            _ => false,
+            None => (self.left_open || self.right_open) && self.start_expr == self.end_expr,
+            Some(std::cmp::Ordering::Less) => false,
         }
     }
 
@@ -1195,7 +1245,32 @@ impl NumInterval {
         !self.left_open
             && !self.right_open
             && self.start.is_finite()
-            && self.start.cmp_exact(&self.end) == Some(std::cmp::Ordering::Equal)
+            && (self.start.cmp_conservative(&self.end) == Some(std::cmp::Ordering::Equal)
+                || self.start_expr == self.end_expr)
+    }
+
+    /// Conservative intersection check for disjointness proofs: returns `true` if the two intervals
+    /// MIGHT overlap (including whenever approximate endpoints fall within f64 uncertainty!).
+    fn may_overlap(&self, other: &NumInterval) -> bool {
+        use std::cmp::Ordering;
+        // Disjoint only if strictly separated: `self.end < other.start` or `other.end < self.start`
+        // (or equal with at least one open endpoint, proven via exact comparison or identical AST!)
+        let sep_left = match self.end.cmp_conservative(&other.start) {
+            Some(Ordering::Less) => true,
+            Some(Ordering::Equal) => self.right_open || other.left_open,
+            None => (self.right_open || other.left_open) && self.end_expr == other.start_expr,
+            Some(Ordering::Greater) => false,
+        };
+        if sep_left {
+            return false;
+        }
+        let sep_right = match other.end.cmp_conservative(&self.start) {
+            Some(Ordering::Less) => true,
+            Some(Ordering::Equal) => other.right_open || self.left_open,
+            None => (other.right_open || self.left_open) && other.end_expr == self.start_expr,
+            Some(Ordering::Greater) => false,
+        };
+        !sep_right
     }
 
     fn intersect(&self, other: &NumInterval) -> Option<NumInterval> {
@@ -1313,6 +1388,10 @@ fn eval_interval_endpoint(
     eb: &mut EvalBudget,
 ) -> Option<Endpoint> {
     if !eb.tick() {
+        return None;
+    }
+    // Never turn an undefined-function surrogate (`f(0)`) into a concrete interval endpoint!
+    if !e.undefined_func_names().is_empty() {
         return None;
     }
     match e {
@@ -1457,16 +1536,23 @@ pub fn normalize_interval_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr
     normalize_interval_set_budgeted(expr, budget, &mut eb)
 }
 
-fn intersect_interval_lists(a: &[NumInterval], b: &[NumInterval]) -> Vec<NumInterval> {
+fn intersect_interval_lists_budgeted(
+    a: &[NumInterval],
+    b: &[NumInterval],
+    eb: &mut EvalBudget,
+) -> Option<Vec<NumInterval>> {
     let mut out = Vec::new();
     for ia in a {
         for ib in b {
+            if !eb.tick() || out.len() >= 512 {
+                return None;
+            }
             if let Some(inter) = ia.intersect(ib) {
                 out.push(inter);
             }
         }
     }
-    normalize_intervals(out)
+    Some(normalize_intervals(out))
 }
 
 fn normalize_intervals(mut ivs: Vec<NumInterval>) -> Vec<NumInterval> {
@@ -1532,7 +1618,7 @@ pub fn relation_to_set_budgeted(
 
     for rel in rels {
         let ivs = single_relation_to_intervals(rel, &var, budget, eb)?;
-        current = intersect_interval_lists(&current, &ivs);
+        current = intersect_interval_lists_budgeted(&current, &ivs, eb)?;
     }
 
     Some(intervals_to_set_expr(&current))
@@ -1586,15 +1672,28 @@ pub fn conditions_pairwise_disjoint(
             let Some(ivs) = single_relation_to_intervals(rel, &var, budget, eb) else {
                 return false;
             };
-            current = intersect_interval_lists(&current, &ivs);
+            let Some(next) = intersect_interval_lists_budgeted(&current, &ivs, eb) else {
+                return false;
+            };
+            current = next;
         }
         lists.push(current);
     }
 
     for i in 0..lists.len() {
         for j in (i + 1)..lists.len() {
-            if !intersect_interval_lists(&lists[i], &lists[j]).is_empty() {
+            if !eb.tick() {
                 return false;
+            }
+            for ia in &lists[i] {
+                for ib in &lists[j] {
+                    if !eb.tick() {
+                        return false;
+                    }
+                    if ia.may_overlap(ib) {
+                        return false;
+                    }
+                }
             }
         }
     }
