@@ -440,4 +440,88 @@ def test_astra_round4_math_soundness_p0s():
     assert V("1", r"\det\begin{pmatrix}1\end{pmatrix}") is True
 
 
+def test_astra_round5_regressions():
+    # Pass A #1: multiple \boxed{} separated by OR must not merge into thousands integer
+    res_boxed = parse(r"$\boxed{1}\text{OR}\boxed{234}$")
+    assert verify(L("1234"), res_boxed) is False
+    assert verify(L("1, 234"), res_boxed) is True
+
+    # Pass A #2: plain-mode multi-digit Unicode superscripts & negative Unicode superscripts
+    assert verify(L("4096"), parse("2¹²")) is True
+    assert verify(L("2"), parse("2¹²")) is False
+    assert verify(L("1/4096"), parse("$2⁻¹²$", fallback_mode="no_fallback")) is True
+    assert verify(L("4096"), parse("$2⁻¹²$", fallback_mode="no_fallback")) is False
+    assert verify(L("1/4096"), parse("2⁻¹²")) is True
+
+    # Pass A #3: plain-mode parenthesized thousands separator vs LaTeX interval/pair
+    assert verify(L("2468"), parse("2*(1,234)")) is True
+    assert verify(L("1234"), parse("$(1,234)$", fallback_mode="no_fallback")) is False
+
+    # Pass A #4: bold single-letter math variable must not be stripped as a unit
+    assert verify(L("2"), parse(r"$2\mathbf{x}$")) is False
+    assert verify(L("2x"), parse(r"$2\mathbf{x}$")) is True
+
+    # Pass A #5: \mathrm{e} must not merge into scientific notation `2e+1`
+    assert verify(L("20"), parse(r"$2\mathrm{e}+1$")) is False
+    assert verify(L("2*e+1"), parse(r"$2\mathrm{e}+1$")) is True
+    assert verify(L(r"1-\frac{1}{e}"), parse(r"$1-\frac{1}{\mathrm{e}}$")) is True
+
+    # Pass A #6: int subclass overriding to_bytes / bit_length must use C-level int value
+    class SpoofInt(int):
+        def to_bytes(self, *args, **kwargs):
+            return b"\x01"
+
+        def bit_length(self):
+            return 1
+
+    big = 1 << 80
+    spoof = SpoofInt(big)
+    assert verify(spoof, 1) is False
+    assert verify(spoof, big) is True
+    expr_one = L("1")[0]
+    expr_big = L(str(big))[0]
+    assert (expr_one == spoof) is False
+    assert (expr_big == spoof) is True
+
+    # Pass B #8: chained extra constraints and non-chain systems
+    assert V("x=2", "x=y=2") is False
+
+    # Pass B #9: x/x=2, |x|=-1, ln(0)=42, \text{e}=5 must NOT unwrap to RHS
+    assert V("2", r"\frac{x}{x}=2") is False
+    assert V("-1", "|x|=-1") is False
+    assert V("42", r"\ln(0)=42") is False
+    assert V("5", r"\text{e}=5") is False
+
+    # Pass B #12: large-constant offset equations with nonlinear LHS
+    assert V("x^2=10000000000", "x^2+1=10000000000") is False
+    assert V("x^2-10000000000=0", "x^2+1-10000000000=0") is False
+    assert V("x^2+10000000000", "x^2+1+10000000000") is False
+    assert V("x^2=10000000000", "x^2=10000000000") is True
+
+    # Pass B #13: undefined-function proportionality preserves argument identity
+    assert V("f(0)=10", "f(1)=20") is False
+    assert V("f(0)=10", "2f(0)=20") is True
+
+    # Pass B #14: mixed-sign probing still fires when an integer-bound variable is present
+    assert V(r"\sum_{k=1}^{n}|x+y|", "n(|x|+|y|)") is False
+    assert V(r"\sum_{k=1}^{n}(x+y)", "n(x+y)") is True
+
+    # Pass B #17: exp product combining in complex, power, and derivative evaluators
+    assert V("0", r"i\exp(-800)\exp(400)\exp(400)") is False
+    assert V("i", r"i\exp(-800)\exp(400)\exp(400)") is True
+    assert V("1", r"\exp(-800)\exp(400)^2") is True
+    assert V("1", r"\frac{d}{dx}\left(x\exp(-800)\exp(400)\exp(400)\right)") is True
+
+    # Pass B #18: two-sided jump discontinuity at large offset rejected
+    assert V("100000", r"\lim_{x\to 0}(100000+\text{sign}(x))") is False
+
+    # Pass B #19: domain-invalid tail at infinity rejected
+    assert V("1", r"\lim_{x\to\infty}\text{sign}(\sqrt{2000-x})") is False
+
+    # Pass B #22: `0 * lim_{t->0} t` evaluates to 0 while `0 * lim_{t->oo} t` is rejected
+    assert V("0", r"0\cdot\lim_{t\to 0}t") is True
+    assert V("0", r"0\cdot\lim_{t\to\infty}t") is False
+
+
+
 

@@ -318,7 +318,7 @@ pub fn extract_boxed_content(text: &str, mode: BoxedMode) -> String {
         return text.to_string();
     }
     results.reverse();
-    results.join(",")
+    results.join(", ")
 }
 
 /// Remove unescaped `"` and quoting `'` characters while preserving mathematical primes (`f'(x)`, `x''`).
@@ -720,7 +720,7 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
                 let s = text
                     .replace("\\mathrm{T}", "T")
                     .replace("\\mathrm{d}", "d")
-                    .replace("\\mathrm{e}", "e");
+                    .replace("\\mathrm{e}", "{e}");
                 text = Cow::Owned(s);
             }
             if text.contains("{\\rm d}") {
@@ -880,8 +880,11 @@ pub fn normalize_latex(input: &str, config: &NormalizationConfig) -> String {
             if let Some(caps) = UNIT_SUPERSCRIPT_RE.captures(&text) {
                 let m = caps.get(0).unwrap();
                 let inner = caps.get(1).map_or("", |c| c.as_str()).trim();
-                // Preserve mathematical constants & operators like `2\mathrm{i}`, `2\text{e}`!
-                let is_math_const_or_var = matches!(inner, "i" | "e" | "I" | "E" | "Re" | "Im");
+                // Preserve mathematical constants, operators, and single-letter variables (`2\mathrm{i}`, `2\mathbf{x}`)!
+                let is_single_letter_unit =
+                    matches!(inner, "m" | "s" | "g" | "h" | "l" | "L" | "N" | "J" | "W" | "V" | "A" | "K");
+                let is_math_const_or_var = matches!(inner, "i" | "e" | "I" | "E" | "Re" | "Im")
+                    || (inner.chars().count() == 1 && !is_single_letter_unit);
                 let prefix = text[..m.start()].trim();
                 if !is_math_const_or_var && !prefix.is_empty() {
                     let last_ch = prefix.chars().last().unwrap_or(' ');

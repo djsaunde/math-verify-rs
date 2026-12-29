@@ -61,12 +61,14 @@ static EXPR_OR_NUM_RE: Lazy<Regex> = Lazy::new(|| {
         ),
         sign = sign
     );
-    // Must end in a digit, `,ddd` thousands group, `%`, or `)` so trailing markdown bold `**` never matches as an expr!
-    // Allows scientific notation (`1e3+2`, `2+3e4`), thousands-grouped digits (`1+2,345`), and Unicode ops (`3 × 4`, `42 − 10`).
-    let body = r"(?:,\d{3}|[\d\.\s\+\-\u{2212}\*×/\^\(\)÷eE%])*";
+    // Must end in a digit, `,ddd` thousands group, Unicode superscript digit, `%`, or `)` so trailing markdown bold `**` never matches!
+    // Allows scientific notation (`1e3+2`), thousands-grouped digits (`1+2,345`), Unicode ops (`3 × 4`, `42 − 10`), and Unicode exponents (`2¹²`, `2⁻¹²`).
+    let sup = r"\u{2070}\u{00B9}\u{00B2}\u{00B3}\u{2074}-\u{2079}";
+    let body = format!(r"(?:,\d{{3}}|[\d\.\s\+\-\u{{2212}}\*×/\^\(\)÷eE%\u{{207A}}\u{{207B}}{sup}])*", sup = sup);
     let expr = format!(
-        r"(?P<expr>[+\-\u{{2212}}]?\(?[+\-\u{{2212}}]?(?:\d|\.\d){body}[\+\-\u{{2212}}\*×/\^\(\)÷]{body}(?:,\d{{3}}|[\d\)%]))",
-        body = body
+        r"(?P<expr>[+\-\u{{2212}}]?\(?[+\-\u{{2212}}]?(?:\d|\.\d){body}(?:[\+\-\u{{2212}}\*×/\^\(\)÷]{body}(?:,\d{{3}}|[\d\)%{sup}])|[\u{{207A}}\u{{207B}}]?[{sup}]+))",
+        body = body,
+        sup = sup
     );
     let prefix = r"(?:^|[\s=])(?:\*\*)?";
     let suffix = r"(?:\*\*)?(?:[.,:\s\)\$]|$)";
@@ -712,6 +714,14 @@ fn collect_expr_candidates_from<'a>(
         // Reject truncated digit prefixes or arithmetic continuations on `num_full` (P1-17):
         if caps.name("num_full").is_some() {
             if pred.as_bytes().get(end).is_some_and(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if pred[end..].chars().next().is_some_and(|c| {
+                matches!(
+                    c,
+                    '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹' | '⁻' | '⁺'
+                )
+            }) {
                 continue;
             }
             let after_ws = pred[end..].trim_start();

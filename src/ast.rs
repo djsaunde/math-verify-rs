@@ -278,10 +278,10 @@ impl Expr {
     }
 
     /// True if the expression consists purely of assignable variable symbols or undefined function calls.
-    /// Excludes mathematical constants (`e`, `i`, `pi`) so `e = 5` or `i = 5` cannot unwrap to `5`!
+    /// Excludes mathematical constants (`e`, `i`, `pi`), lowercase `Symbol("e")`, and self-ratios (`x/x`)!
     pub fn is_only_symbols(&self) -> bool {
         match self {
-            Expr::Symbol(_) => true,
+            Expr::Symbol(s) => s != "e",
             Expr::UndefinedFunc { args, .. } => {
                 args.iter().all(|a| a.is_only_symbols() || matches!(a, Expr::Int(_)))
             }
@@ -290,7 +290,7 @@ impl Expr {
                 args,
             } => args.iter().all(|a| a.is_only_symbols()),
             Expr::Mul(args) => args.iter().all(|a| a.is_only_symbols()),
-            Expr::Div(a, b) => a.is_only_symbols() && b.is_only_symbols(),
+            Expr::Div(a, b) => a != b && a.is_only_symbols() && b.is_only_symbols(),
             Expr::Tuple(args) | Expr::FiniteSet(args) => {
                 !args.is_empty() && args.iter().all(|a| a.is_only_symbols())
             }
@@ -333,6 +333,32 @@ impl Expr {
                     }
                 }
                 matches!(items.last(), Some(Expr::Relation { op: RelOp::Eq, .. }))
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `self` is a connected equality chain (`a = b = c = ...`).
+    pub fn is_connected_eq_chain(&self) -> bool {
+        match self {
+            Expr::Relation { op: RelOp::Eq, .. } => true,
+            Expr::And(items) if !items.is_empty() => {
+                if !items
+                    .iter()
+                    .all(|e| matches!(e, Expr::Relation { op: RelOp::Eq, .. }))
+                {
+                    return false;
+                }
+                for w in items.windows(2) {
+                    match (&w[0], &w[1]) {
+                        (
+                            Expr::Relation { rhs: r0, .. },
+                            Expr::Relation { lhs: l1, .. },
+                        ) if r0 == l1 => {}
+                        _ => return false,
+                    }
+                }
+                true
             }
             _ => false,
         }
@@ -549,8 +575,6 @@ impl Expr {
         let d = depth + 1;
         match self {
             Expr::Const(MathConst::Infinity | MathConst::NegInfinity) => true,
-            // Limits may evaluate to +/-infinity (`0 * lim_{t->oo} t` must not silently fold to `0`!)
-            Expr::Limit { .. } => true,
             Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => a.contains_infinity_depth(d),
             Expr::Add(v)
             | Expr::Mul(v)
@@ -565,24 +589,56 @@ impl Expr {
             Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
                 args.iter().any(|x| x.contains_infinity_depth(d))
             }
+            Expr::Matrix { data, .. } => data.iter().any(|x| x.contains_infinity_depth(d)),
+            _ => false,
+        }
+    }
+
+    /// True if the expression contains a `Limit` anywhere (may be finite OR infinite — never fold `0 * lim` to 0 or NaN!).
+    pub fn contains_limit_node(&self) -> bool {
+        self.contains_limit_depth(0)
+    }
+
+    fn contains_limit_depth(&self, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        let d = depth + 1;
+        match self {
+            Expr::Limit { .. } => true,
+            Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => a.contains_limit_depth(d),
+            Expr::Add(v)
+            | Expr::Mul(v)
+            | Expr::Tuple(v)
+            | Expr::FiniteSet(v)
+            | Expr::Union(v)
+            | Expr::Intersection(v)
+            | Expr::And(v) => v.iter().any(|x| x.contains_limit_depth(d)),
+            Expr::Div(a, b) | Expr::Pow(a, b) | Expr::PlusMinus(a, b) | Expr::SetDiff(a, b) => {
+                a.contains_limit_depth(d) || b.contains_limit_depth(d)
+            }
+            Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
+                args.iter().any(|x| x.contains_limit_depth(d))
+            }
             Expr::Sum {
                 lower, upper, body, ..
             }
             | Expr::Prod {
                 lower, upper, body, ..
             } => {
-                lower.contains_infinity_depth(d)
-                    || upper.contains_infinity_depth(d)
-                    || body.contains_infinity_depth(d)
+                lower.contains_limit_depth(d)
+                    || upper.contains_limit_depth(d)
+                    || body.contains_limit_depth(d)
             }
             Expr::Integral {
                 lower, upper, body, ..
             } => {
-                lower.as_deref().is_some_and(|e| e.contains_infinity_depth(d))
-                    || upper.as_deref().is_some_and(|e| e.contains_infinity_depth(d))
-                    || body.contains_infinity_depth(d)
+                lower.as_deref().is_some_and(|e| e.contains_limit_depth(d))
+                    || upper.as_deref().is_some_and(|e| e.contains_limit_depth(d))
+                    || body.contains_limit_depth(d)
             }
-            Expr::Matrix { data, .. } => data.iter().any(|x| x.contains_infinity_depth(d)),
+            Expr::Derivative { body, .. } => body.contains_limit_depth(d),
+            Expr::Matrix { data, .. } => data.iter().any(|x| x.contains_limit_depth(d)),
             _ => false,
         }
     }

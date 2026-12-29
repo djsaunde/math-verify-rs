@@ -315,3 +315,133 @@ fn test_astra_round4_panics_budgets_and_soundness() {
     };
     assert!(!expr_eq(&Expr::int(1), &sin0_eq_1, &tiny_cfg, 0));
 }
+
+#[test]
+fn test_astra_round5_regressions() {
+    use crate::ast::{Expr, LimitDir, MathConst, RelOp};
+    use crate::simplify::simplify_basic;
+    use crate::verifier::expr_eq;
+
+    let bcfg = BudgetConfig::default();
+    let vcfg = VerifyConfig::default();
+
+    // Pass B #8: non-chain And(x=1, y=2) vs 2, contradictory gold And(x=1, 1=2) vs x=2,
+    // and extra symbolic constraint x=y=2 vs x=2
+    let x_eq_1 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::int(1)) };
+    let y_eq_2 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("y".into())), rhs: Box::new(Expr::int(2)) };
+    let x_eq_2 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::int(2)) };
+    let one_eq_2 = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::int(1)), rhs: Box::new(Expr::int(2)) };
+    let x_eq_y = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::Symbol("y".into())) };
+    assert!(!expr_eq(&Expr::int(2), &Expr::And(vec![x_eq_1.clone(), y_eq_2.clone()]), &vcfg, 0));
+    assert!(!expr_eq(&Expr::And(vec![x_eq_1, one_eq_2]), &x_eq_2, &vcfg, 0));
+    assert!(!expr_eq(&x_eq_2, &Expr::And(vec![x_eq_y, y_eq_2]), &vcfg, 0));
+
+    // Pass B #10: budget exhaustion on symbolic-LHS equation must NOT fail open
+    let tiny_cfg = VerifyConfig {
+        budget: BudgetConfig { max_eval_steps: 2, ..bcfg },
+        ..vcfg
+    };
+    let x_minus_x_eq_1 = Expr::Relation {
+        op: RelOp::Eq,
+        lhs: Box::new(Expr::Add(vec![
+            Expr::Symbol("x".into()),
+            Expr::Neg(Box::new(Expr::Symbol("x".into()))),
+        ])),
+        rhs: Box::new(Expr::int(1)),
+    };
+    assert!(!expr_eq(&Expr::int(1), &x_minus_x_eq_1, &tiny_cfg, 0));
+
+    // Pass B #11: exact decimal nonzero residual `0 = 1e-13` must NOT equal `1 = 1`
+    let one_eq_one = Expr::Relation { op: RelOp::Eq, lhs: Box::new(Expr::int(1)), rhs: Box::new(Expr::int(1)) };
+    let zero_eq_tiny = Expr::Relation {
+        op: RelOp::Eq,
+        lhs: Box::new(Expr::int(0)),
+        rhs: Box::new(Expr::Float(1e-13, "1e-13".into())),
+    };
+    assert!(!expr_eq(&one_eq_one, &zero_eq_tiny, &vcfg, 0));
+
+    // Pass B #15: exact decimal endpoints in intervals (`0.1 == 1/10`)
+    let x_ge_01 = Expr::Relation {
+        op: RelOp::Ge,
+        lhs: Box::new(Expr::Symbol("x".into())),
+        rhs: Box::new(Expr::Float(0.1, "0.1".into())),
+    };
+    let x_le_tenth = Expr::Relation {
+        op: RelOp::Le,
+        lhs: Box::new(Expr::Symbol("x".into())),
+        rhs: Box::new(Expr::Div(Box::new(Expr::int(1)), Box::new(Expr::int(10)))),
+    };
+    let tenth_cond = Expr::And(vec![x_ge_01, x_le_tenth]);
+    assert!(!expr_eq(&tenth_cond, &Expr::EmptySet, &vcfg, 0));
+    assert!(expr_eq(
+        &tenth_cond,
+        &Expr::FiniteSet(vec![Expr::Div(Box::new(Expr::int(1)), Box::new(Expr::int(10)))]),
+        &vcfg,
+        0
+    ));
+
+    // Pass B #16: unevaluated matrix power must NOT commute with another matrix
+    let mat_a = Expr::Matrix {
+        rows: 2,
+        cols: 2,
+        data: vec![Expr::int(1), Expr::int(1), Expr::int(0), Expr::int(0)],
+    };
+    let mat_b = Expr::Matrix {
+        rows: 2,
+        cols: 2,
+        data: vec![Expr::int(1), Expr::int(0), Expr::int(0), Expr::int(0)],
+    };
+    let a17 = Expr::Pow(Box::new(mat_a), Box::new(Expr::int(17)));
+    let ab = Expr::Mul(vec![a17.clone(), mat_b.clone()]);
+    let ba = Expr::Mul(vec![mat_b, a17]);
+    assert!(!expr_eq(&ab, &ba, &vcfg, 0));
+
+    // Pass B #20: definite integral over `[2^53, 2^53 + 1]` must NOT collapse to 0
+    let p53 = Expr::Pow(Box::new(Expr::int(2)), Box::new(Expr::int(53)));
+    let p53_plus_1 = Expr::Add(vec![p53.clone(), Expr::int(1)]);
+    let unit_int = Expr::Integral {
+        var: Some("x".into()),
+        lower: Some(Box::new(p53)),
+        upper: Some(Box::new(p53_plus_1)),
+        body: Box::new(Expr::int(1)),
+    };
+    assert!(!expr_eq(&Expr::int(0), &unit_int, &vcfg, 0));
+
+    // Pass B #21: huge `And` relation comparisons must honor eval budget without quadratic blowup
+    let mut big_sum_terms = Vec::with_capacity(200);
+    for _ in 0..200 {
+        big_sum_terms.push(Expr::int(1));
+    }
+    let big_rhs = Expr::Add(big_sum_terms);
+    let r_zero = Expr::Relation { op: RelOp::Gt, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(Expr::int(0)) };
+    let r_big = Expr::Relation { op: RelOp::Gt, lhs: Box::new(Expr::Symbol("x".into())), rhs: Box::new(big_rhs) };
+    let mut lhs_and = Vec::with_capacity(320);
+    let mut rhs_and = Vec::with_capacity(320);
+    for _ in 0..160 {
+        lhs_and.push(r_zero.clone());
+        rhs_and.push(r_big.clone());
+    }
+    for _ in 0..160 {
+        lhs_and.push(r_big.clone());
+        rhs_and.push(r_zero.clone());
+    }
+    let budget_1 = VerifyConfig {
+        budget: BudgetConfig { max_eval_steps: 1, ..bcfg },
+        ..vcfg
+    };
+    let t0 = std::time::Instant::now();
+    let _ = expr_eq(&Expr::And(lhs_and), &Expr::And(rhs_and), &budget_1, 0);
+    assert!(t0.elapsed().as_millis() < 50);
+
+    // Pass B #22: `0 * lim_{t->0} t` must stay evaluable to `0` (not `NaN`),
+    // while `0 * lim_{t->oo} t` stays rejected
+    let lim_zero = Expr::Limit {
+        var: "t".into(),
+        point: Box::new(Expr::int(0)),
+        dir: LimitDir::Both,
+        body: Box::new(Expr::Symbol("t".into())),
+    };
+    let zero_times_lim = Expr::Mul(vec![Expr::int(0), lim_zero]);
+    assert_ne!(simplify_basic(zero_times_lim.clone(), &bcfg), Expr::Const(MathConst::NaN));
+    assert!(expr_eq(&Expr::int(0), &zero_times_lim, &vcfg, 0));
+}

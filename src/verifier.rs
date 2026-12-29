@@ -8,10 +8,12 @@ use crate::numeric::{
     eval_real_const_budgeted, float_rounded_eq, round_rational_to_places,
 };
 use crate::simplify::{
-    conditions_pairwise_disjoint, normalize_interval_set, relation_to_set, simplify_basic,
+    conditions_pairwise_disjoint, normalize_interval_set_budgeted, relation_to_set_budgeted,
+    simplify_basic,
 };
 use num_complex::Complex64;
 use num_rational::BigRational;
+use num_traits::Zero;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -153,12 +155,18 @@ fn has_explicit_undefined_op(expr: &Expr) -> bool {
             kind: FuncKind::Gamma,
             args,
         } if args.len() == 1 => {
-            if let Some(v) = eval_real_const_budgeted(&args[0], 32, &mut EvalBudget::unlimited_steps(256)) {
+            if let Some(v) =
+                eval_real_const_budgeted(&args[0], 32, &mut EvalBudget::unlimited_steps(256))
+            {
                 v <= 0.0 && v.fract() == 0.0
             } else {
                 false
             }
         }
+        Expr::Func {
+            kind: FuncKind::Ln | FuncKind::Log | FuncKind::Log10,
+            args,
+        } if !args.is_empty() => args[0].is_zero(),
         Expr::Neg(a) | Expr::Percent(a) | Expr::Transpose(a) => has_explicit_undefined_op(a),
         Expr::Add(v) | Expr::Mul(v) | Expr::Tuple(v) | Expr::FiniteSet(v) | Expr::And(v) => {
             v.iter().any(has_explicit_undefined_op)
@@ -234,17 +242,17 @@ fn expr_eq_inner(
     // 2. Relation-to-set conversion BEFORE assignment/equation unwrapping when the opposite side is a set
     // (fixes `|x| = 1` vs `{1}` / `{-1, 1}` AND reverse `allow_set_relation_comp` `{1}` vs `2x = 2`!)
     if gold.is_relation() && pred.is_set_like() {
-        if let Some(s) = relation_to_set(&gold, &cfg.budget) {
+        if let Some(s) = relation_to_set_budgeted(&gold, &cfg.budget, eb) {
             gold = Cow::Owned(s);
         }
     }
     if cfg.allow_set_relation_comp && pred.is_relation() && gold.is_set_like() {
-        if let Some(s) = relation_to_set(&pred, &cfg.budget) {
+        if let Some(s) = relation_to_set_budgeted(&pred, &cfg.budget, eb) {
             pred = Cow::Owned(s);
         }
     }
 
-    // 3. Assignment & equation chain unwrapping (asymmetric, matching grader.py, with consistency checks)
+    // 3. Assignment & equation chain unwrapping (asymmetric, matching grader.py, with strict consistency checks)
     if let (Some(g_chain), Some(p_chain)) = (
         extract_eq_chain_members(&gold),
         extract_eq_chain_members(&pred),
@@ -271,6 +279,16 @@ fn expr_eq_inner(
     let is_pred_eq = pred.is_equation();
 
     if is_gold_assign {
+        // Validate gold chain intermediate equalities too (rejects `And(x=1, 1=2)` vs `x=2`!)
+        let gold_chain_ok = match gold.as_ref() {
+            Expr::And(items) if items.len() >= 2 => items[1..]
+                .iter()
+                .all(|it| equation_is_consistent(it, cfg, d, eb)),
+            _ => true,
+        };
+        if !gold_chain_ok {
+            return false;
+        }
         if let (Some((flhs, _, _)), Some((_, lrhs, _))) = (
             relation_lhs_rhs(take_first_relation(&gold)),
             relation_lhs_rhs(take_last_relation(&gold)),
@@ -283,15 +301,38 @@ fn expr_eq_inner(
         }
     }
     if is_pred_assign {
-        // Validate every intermediate equality unconditionally (rejects `x = 1 = 2` vs `x = 2` AND vs `2`!)
+        // Validate every intermediate equality unconditionally (rejects `x = 1 = 2` vs `x = 2` AND vs `2`,
+        // and refuses to drop extra symbolic constraints like `x = y = 2` vs `x = 2`!)
+        let gold_free = gold.free_symbols();
         let pred_chain_ok = match pred.as_ref() {
-            Expr::And(items) if items.len() >= 2 => items[1..]
-                .iter()
-                .all(|it| equation_is_consistent(it, cfg, d, eb)),
+            Expr::And(items) if items.len() >= 2 => {
+                let extra_sym = is_gold_eq
+                    && items[1..].iter().any(|it| {
+                        relation_lhs_rhs(it).is_some_and(|(l, _, _)| {
+                            l.free_symbols().iter().any(|s| !gold_free.contains(s))
+                        })
+                    });
+                !extra_sym
+                    && items[1..]
+                        .iter()
+                        .all(|it| equation_is_consistent(it, cfg, d, eb))
+            }
             _ => true,
         };
         if !pred_chain_ok {
             return false;
+        }
+        // Reject impossible `|x| = negative` assignments (`|x| = -1` vs `-1`)!
+        if let Some((flhs, _, _)) = relation_lhs_rhs(take_first_relation(&pred)) {
+            if matches!(flhs, Expr::Func { kind: FuncKind::Abs, .. }) {
+                if let Some((_, lrhs, _)) = relation_lhs_rhs(take_last_relation(&pred)) {
+                    if let Some(rv) = eval_real_const_budgeted(lrhs, cfg.budget.max_depth, eb) {
+                        if rv < 0.0 {
+                            return false;
+                        }
+                    }
+                }
+            }
         }
         if let (Some((flhs, _, _)), Some((_, lrhs, _))) = (
             relation_lhs_rhs(take_first_relation(&pred)),
@@ -305,7 +346,7 @@ fn expr_eq_inner(
         }
     }
 
-    if is_pred_eq && !is_gold_eq {
+    if is_pred_eq && !is_gold_eq && pred.is_connected_eq_chain() {
         let can_unwrap = if is_pred_assign {
             true
         } else {
@@ -324,12 +365,12 @@ fn expr_eq_inner(
 
     // Re-check relation-to-set after unwrapping `z \in [-3/2, -1] U [1, 3/2]` -> `[-3/2, -1] U [1, 3/2]`!
     if gold.is_relation() && pred.is_set_like() {
-        if let Some(s) = relation_to_set(&gold, &cfg.budget) {
+        if let Some(s) = relation_to_set_budgeted(&gold, &cfg.budget, eb) {
             gold = Cow::Owned(s);
         }
     }
     if cfg.allow_set_relation_comp && pred.is_relation() && gold.is_set_like() {
-        if let Some(s) = relation_to_set(&pred, &cfg.budget) {
+        if let Some(s) = relation_to_set_budgeted(&pred, &cfg.budget, eb) {
             pred = Cow::Owned(s);
         }
     }
@@ -409,6 +450,9 @@ fn equation_is_consistent(expr: &Expr, cfg: &VerifyConfig, d: usize, eb: &mut Ev
             if !lhs.undefined_func_names().is_empty() {
                 return true;
             }
+            if matches!(lhs.as_ref(), Expr::Symbol(s) if s == "e") {
+                return expr_eq_inner(&Expr::Const(MathConst::E), rhs, cfg, d, false, eb);
+            }
             let lhs_free = lhs.free_symbols();
             if !lhs_free.is_empty() {
                 // Reject provably impossible constant-LHS symbolic contradictions like `x - x = 1`!
@@ -427,6 +471,9 @@ fn equation_is_consistent(expr: &Expr, cfg: &VerifyConfig, d: usize, eb: &mut Ev
                     if approx_real_eq(v1, v2, 10) && !approx_real_eq(v1, vr, 8) {
                         return false;
                     }
+                }
+                if eb.steps_left == 0 || eb.is_timed_out() {
+                    return false;
                 }
                 return true;
             }
@@ -614,8 +661,8 @@ fn compare_piecewise(
     }
     let g_conds: Vec<Option<&Expr>> = gb.iter().map(|(_, c)| c.as_ref()).collect();
     let p_conds: Vec<Option<&Expr>> = pb.iter().map(|(_, c)| c.as_ref()).collect();
-    if conditions_pairwise_disjoint(&g_conds, &cfg.budget)
-        && conditions_pairwise_disjoint(&p_conds, &cfg.budget)
+    if conditions_pairwise_disjoint(&g_conds, &cfg.budget, eb)
+        && conditions_pairwise_disjoint(&p_conds, &cfg.budget, eb)
     {
         let mut used = vec![false; pb.len()];
         for (gv, gc) in gb {
@@ -841,13 +888,35 @@ fn compare_relations(
     eb: &mut EvalBudget,
 ) -> bool {
     if let (Expr::And(gv), Expr::And(pv)) = (gold, pred) {
+        // For large univariate conjunctions (e.g. >16 terms), try O(n) exact interval solving FIRST
+        // to avoid O(n^2) pairwise matching overhead and strictly honor the shared EvalBudget!
+        if gv.len() > 16 || pv.len() > 16 {
+            let g_vars = gold.free_symbols();
+            if g_vars.len() == 1
+                && g_vars == pred.free_symbols()
+                && gold.undefined_func_apps() == pred.undefined_func_apps()
+            {
+                if let (Some(gs), Some(ps)) = (
+                    relation_to_set_budgeted(gold, &cfg.budget, eb),
+                    relation_to_set_budgeted(pred, &cfg.budget, eb),
+                ) {
+                    return compare_sets_and_tuples(&gs, &ps, cfg, d, eb);
+                }
+            }
+        }
         if gv.len() == pv.len() {
             // Order-independent 1-to-1 matching (`1 < x < 3` vs `3 > x > 1`, upstream PR #97)
             let mut used = vec![false; pv.len()];
             let mut all_matched = true;
             for g in gv {
+                if !eb.tick() {
+                    return false;
+                }
                 let mut matched = false;
                 for (j, p) in pv.iter().enumerate() {
+                    if !eb.tick() {
+                        return false;
+                    }
                     if !used[j] && compare_relations(g, p, cfg, d, eb) {
                         used[j] = true;
                         matched = true;
@@ -891,8 +960,8 @@ fn compare_relations(
             && gold.undefined_func_apps() == pred.undefined_func_apps()
         {
             if let (Some(gs), Some(ps)) = (
-                relation_to_set(gold, &cfg.budget),
-                relation_to_set(pred, &cfg.budget),
+                relation_to_set_budgeted(gold, &cfg.budget, eb),
+                relation_to_set_budgeted(pred, &cfg.budget, eb),
             ) {
                 if compare_sets_and_tuples(&gs, &ps, cfg, d, eb) {
                     return true;
@@ -920,8 +989,8 @@ fn compare_relations(
             && !contains_complex_only_op(pred)
         {
             if let (Some(gs), Some(ps)) = (
-                relation_to_set(gold, &cfg.budget),
-                relation_to_set(pred, &cfg.budget),
+                relation_to_set_budgeted(gold, &cfg.budget, eb),
+                relation_to_set_budgeted(pred, &cfg.budget, eb),
             ) {
                 return compare_sets_and_tuples(&gs, &ps, cfg, d, eb);
             }
@@ -929,7 +998,7 @@ fn compare_relations(
     }
 
     // Direct match on both sides (fast path for `f(y) = y`, `F_n = \sum...`).
-    // If both sides have identical LHS (`x = 10^12` vs `x = 10^12 + 1`), exact RHS equality is decisive! (P0-04)
+    // Also detect exact nonzero constant shift on shared RHS (`x^2 = 10^10` vs `x^2 + 1 = 10^10`!)
     if gop == pop {
         let lhs_same = expr_eq_inner(gl, pl, cfg, d, false, eb);
         let rhs_same = expr_eq_inner(gr, pr, cfg, d, false, eb);
@@ -939,8 +1008,21 @@ fn compare_relations(
         if lhs_same && !rhs_same && gl == pl && gr.free_symbols().is_empty() && pr.free_symbols().is_empty() {
             return false;
         }
-        if rhs_same && !lhs_same && gr == pr && gl.free_symbols().is_empty() && pl.free_symbols().is_empty() {
-            return false;
+        if rhs_same && !lhs_same && gr == pr {
+            if gl.free_symbols().is_empty() && pl.free_symbols().is_empty() {
+                return false;
+            }
+            // If `gl - pl` simplifies to a nonzero constant (e.g. `x^2 - (x^2 + 1) = -1`),
+            // then `gl = c` and `pl = c` differ by a constant shift and cannot share roots!
+            let shift = simplify_basic(
+                Expr::Add(vec![gl.clone(), Expr::Neg(Box::new(pl.clone()))]),
+                &cfg.budget,
+            );
+            if shift.free_symbols().is_empty()
+                && !expr_eq_inner(&shift, &Expr::zero(), cfg, d, false, eb)
+            {
+                return false;
+            }
         }
     }
     if gop.flip() == pop
@@ -960,7 +1042,33 @@ fn compare_relations(
         &cfg.budget,
     );
 
+    // Exact zero-vs-nonzero check on constant decimal/rational residuals (`1=1` != `0=Float(1e-13)`!)
+    if g_diff.free_symbols().is_empty() && p_diff.free_symbols().is_empty() {
+        if let (Some(rg), Some(rp)) = (
+            expr_to_exact_or_decimal_rational(&g_diff, cfg),
+            expr_to_exact_or_decimal_rational(&p_diff, cfg),
+        ) {
+            let zero = BigRational::from_integer(0.into());
+            if (rg == zero) != (rp == zero) {
+                return false;
+            }
+        }
+    }
+
     if gop == pop {
+        if !g_diff.free_symbols().is_empty() && g_diff.free_symbols() == p_diff.free_symbols() {
+            let shift = simplify_basic(
+                Expr::Add(vec![g_diff.clone(), Expr::Neg(Box::new(p_diff.clone()))]),
+                &cfg.budget,
+            );
+            if shift.free_symbols().is_empty() && !shift.contains_nan_or_zoo() {
+                if let Some(r) = eval_exact_rational(&shift, &cfg.budget, 0) {
+                    if !r.is_zero() {
+                        return false;
+                    }
+                }
+            }
+        }
         if expr_eq_inner(&g_diff, &p_diff, cfg, d, false, eb) {
             return true;
         }
@@ -983,15 +1091,14 @@ fn compare_relations(
 
     // For two equations `gl = gr` and `pl = pr`, check univariate relation_to_set equivalence
     // ONLY when both equations reference the same variable(s) AND identical undefined function applications
-    // (prevents `f(x) = 0` matching `f(-x) = 0` or `g(x) = 0`!).
     if gop == RelOp::Eq
         && pop == RelOp::Eq
         && gold.free_symbols() == pred.free_symbols()
         && gold.undefined_func_apps() == pred.undefined_func_apps()
     {
         if let (Some(gs), Some(ps)) = (
-            relation_to_set(gold, &cfg.budget),
-            relation_to_set(pred, &cfg.budget),
+            relation_to_set_budgeted(gold, &cfg.budget, eb),
+            relation_to_set_budgeted(pred, &cfg.budget, eb),
         ) {
             if compare_sets_and_tuples(&gs, &ps, cfg, d, eb) {
                 return true;
@@ -1030,10 +1137,10 @@ fn sample_independent_real(sample_idx: usize, var_idx: usize, signed: bool) -> f
     };
     if signed {
         let sign_seed = seed.wrapping_add(0x517C_C1B7_2722_0A95);
-        // Mix of positive, negative, and mixed-sign points across both magnitude scales
-        if sample_idx < 5 {
+        // Guarantee positive, negative, AND mixed-sign probes even when only 8 samples run!
+        if sample_idx < 3 {
             mag
-        } else if sample_idx < 9 {
+        } else if sample_idx < 5 {
             -mag
         } else if splitmix64_unit(sign_seed) < 0.5 {
             -mag
@@ -1055,7 +1162,11 @@ fn are_proportional(
     eb: &mut EvalBudget,
 ) -> bool {
     // Never run real-only proportionality when either side contains complex-only ops (`x = 0` != `Re(x) = 0`!)
-    if contains_complex_only_op(a) || contains_complex_only_op(b) {
+    // or differing undefined-function applications (`f(0) = 10` != `f(1) = 20`!)
+    if contains_complex_only_op(a)
+        || contains_complex_only_op(b)
+        || a.undefined_func_apps() != b.undefined_func_apps()
+    {
         return false;
     }
     let mut vars = a.free_symbols();
@@ -1063,10 +1174,10 @@ fn are_proportional(
     let var_list: Vec<String> = vars.into_iter().collect();
 
     if var_list.is_empty() {
-        // Exact rational zero-vs-nonzero check first (`1 = 1` != `0 = 1/10^{13}`!)
+        // Exact decimal/rational zero-vs-nonzero check first (`1 = 1` != `0 = 1e-13`!)
         if let (Some(ra), Some(rb)) = (
-            eval_exact_rational(a, &cfg.budget, 0),
-            eval_exact_rational(b, &cfg.budget, 0),
+            expr_to_exact_or_decimal_rational(a, cfg),
+            expr_to_exact_or_decimal_rational(b, cfg),
         ) {
             let zero = BigRational::from_integer(0.into());
             let za = ra == zero;
@@ -1166,8 +1277,8 @@ fn compare_sets_and_tuples(
     } else {
         Expr::FiniteSet(vec![pred.clone()])
     };
-    let a_norm = normalize_interval_set(&a_raw, &cfg.budget).unwrap_or(a_raw);
-    let b_norm = normalize_interval_set(&b_raw, &cfg.budget).unwrap_or(b_raw);
+    let a_norm = normalize_interval_set_budgeted(&a_raw, &cfg.budget, eb).unwrap_or(a_raw);
+    let b_norm = normalize_interval_set_budgeted(&b_raw, &cfg.budget, eb).unwrap_or(b_raw);
     let a_set = match a_norm {
         Expr::FiniteSet(v) if v.is_empty() => Expr::EmptySet,
         other => other,
@@ -1498,6 +1609,24 @@ fn compare_numeric_or_algebraic(
             return approx_complex_eq(ga, pb, eff_prec);
         }
         return false;
+    }
+
+    // 3.5 Exact algebraic constant-shift check (`x^2 + 10^10` vs `x^2 + 1 + 10^10`)
+    if !gold.free_symbols().is_empty() && gold.free_symbols() == pred.free_symbols() {
+        let shift = simplify_basic(
+            Expr::Add(vec![gold.clone(), Expr::Neg(Box::new(pred.clone()))]),
+            &cfg.budget,
+        );
+        if shift.is_zero() {
+            return true;
+        }
+        if shift.free_symbols().is_empty() && !shift.contains_nan_or_zoo() {
+            if let Some(r) = eval_exact_rational(&shift, &cfg.budget, 0) {
+                if !r.is_zero() {
+                    return false;
+                }
+            }
+        }
     }
 
     // 4. Independent multi-point probing across positive & negative reals (and complex fallback)

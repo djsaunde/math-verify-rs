@@ -280,7 +280,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                             {
                                                 push_tok!(Token::Comma)
                                             }
-                                            "e" => push_tok!(Token::Text("e".into())),
+                                            "e" => push_tok!(Token::Ident("e".into())),
                                             "i" => push_tok!(Token::Cmd("i".into())),
                                             _ => {
                                                 // Strip wrapping parens like `\text{(C)}` -> `C`
@@ -451,7 +451,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                     num.push('.');
                     i += 1;
                 } else if !has_dot
-                    && paren_bracket_depth == 0
+                    && (plain_mode || paren_bracket_depth == 0)
                     && bytes[i] == b','
                     && i + 3 < n
                     && bytes[i + 1].is_ascii_digit()
@@ -693,7 +693,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                     '⌋' => push_tok!(Token::RFloor),
                     '⌈' => push_tok!(Token::LCeil),
                     '⌉' => push_tok!(Token::RCeil),
-                    '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹' => {
+                    '⁻' | '⁺' | '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹' => {
                         let sup_digit = |c: char| -> Option<char> {
                             match c {
                                 '⁰' => Some('0'),
@@ -709,8 +709,11 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                 _ => None,
                             }
                         };
+                        let is_neg = ch == '⁻';
                         let mut digits = String::new();
-                        digits.push(sup_digit(ch).unwrap());
+                        if let Some(d) = sup_digit(ch) {
+                            digits.push(d);
+                        }
                         while i < n {
                             if let Some(next_ch) = input[i..].chars().next() {
                                 if let Some(d) = sup_digit(next_ch) {
@@ -721,8 +724,17 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                             }
                             break;
                         }
-                        push_tok!(Token::Caret);
-                        push_tok!(Token::Number(digits));
+                        if !digits.is_empty() {
+                            push_tok!(Token::Caret);
+                            if is_neg {
+                                push_tok!(Token::LBrace);
+                                push_tok!(Token::Minus);
+                                push_tok!(Token::Number(digits));
+                                push_tok!(Token::RBrace);
+                            } else {
+                                push_tok!(Token::Number(digits));
+                            }
+                        }
                     }
                     c if c.is_alphabetic() => push_tok!(Token::Ident(c.to_string())),
                     _ => {}

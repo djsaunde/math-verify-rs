@@ -1,8 +1,10 @@
 //! Bounded algebraic simplifier, matrix arithmetic evaluator, and relation-to-set solver.
 
 use crate::ast::{Expr, FuncKind, MathConst, RelOp};
-use crate::config::BudgetConfig;
-use crate::numeric::{eval_exact_rational, eval_real_const};
+use crate::config::{BudgetConfig, EvalBudget};
+use crate::numeric::{
+    decimal_str_to_rational, eval_exact_rational, eval_real_const_budgeted,
+};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -15,6 +17,42 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 pub fn simplify_basic(expr: Expr, budget: &BudgetConfig) -> Expr {
     let mut steps = 0usize;
     simplify_inner(expr, budget, 0, &mut steps)
+}
+
+fn is_safe_to_cancel(expr: &Expr, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match expr {
+        Expr::Int(_)
+        | Expr::Rational(_)
+        | Expr::Float(_, _)
+        | Expr::Symbol(_)
+        | Expr::Const(MathConst::Pi | MathConst::E | MathConst::I | MathConst::EulerGamma) => {
+            true
+        }
+        Expr::Neg(a) | Expr::Percent(a) => is_safe_to_cancel(a, depth + 1),
+        Expr::Add(v) | Expr::Mul(v) => v.iter().all(|e| is_safe_to_cancel(e, depth + 1)),
+        Expr::Pow(b, e) => {
+            matches!(e.as_ref(), Expr::Int(n) if n >= &BigInt::zero())
+                && is_safe_to_cancel(b, depth + 1)
+        }
+        Expr::Func {
+            kind:
+                FuncKind::Sin
+                | FuncKind::Cos
+                | FuncKind::Exp
+                | FuncKind::Abs
+                | FuncKind::Floor
+                | FuncKind::Ceil
+                | FuncKind::Sinh
+                | FuncKind::Cosh
+                | FuncKind::Tanh,
+            args,
+        } => args.iter().all(|e| is_safe_to_cancel(e, depth + 1)),
+        Expr::UndefinedFunc { args, .. } => args.iter().all(|e| is_safe_to_cancel(e, depth + 1)),
+        _ => false,
+    }
 }
 
 fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut usize) -> Expr {
@@ -41,6 +79,13 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                 Expr::Const(MathConst::Infinity) => Expr::Const(MathConst::NegInfinity),
                 Expr::Const(MathConst::NegInfinity) => Expr::Const(MathConst::Infinity),
                 Expr::Neg(inner) => *inner,
+                Expr::Add(terms) => {
+                    let neg_terms = terms
+                        .into_iter()
+                        .map(|x| simplify_inner(Expr::Neg(Box::new(x)), budget, d, steps))
+                        .collect();
+                    simplify_inner(Expr::Add(neg_terms), budget, d, steps)
+                }
                 Expr::Matrix { rows, cols, data } => Expr::Matrix {
                     rows,
                     cols,
@@ -118,6 +163,64 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
                 }
             }
 
+            // Cancel exact opposite pairs `(t, -t)` for total, domain-safe terms (O(n log n))
+            if rest.len() >= 2 {
+                rest.sort_by(|a, b| {
+                    let (ba, sa) = match a {
+                        Expr::Neg(inner) => (inner.as_ref(), 0u8),
+                        other => (other, 1u8),
+                    };
+                    let (bb, sb) = match b {
+                        Expr::Neg(inner) => (inner.as_ref(), 0u8),
+                        other => (other, 1u8),
+                    };
+                    ba.cmp_structural(bb).then(sa.cmp(&sb))
+                });
+                let mut cancelled = Vec::with_capacity(rest.len());
+                let mut i = 0;
+                while i < rest.len() {
+                    let base_i = match &rest[i] {
+                        Expr::Neg(inner) => inner.as_ref(),
+                        other => other,
+                    };
+                    if is_safe_to_cancel(base_i, 0) {
+                        let mut j = i + 1;
+                        let mut neg_cnt = usize::from(matches!(&rest[i], Expr::Neg(_)));
+                        let mut pos_cnt = 1 - neg_cnt;
+                        while j < rest.len() {
+                            let (bj, is_neg) = match &rest[j] {
+                                Expr::Neg(inner) => (inner.as_ref(), true),
+                                other => (other, false),
+                            };
+                            if bj == base_i {
+                                if is_neg {
+                                    neg_cnt += 1;
+                                } else {
+                                    pos_cnt += 1;
+                                }
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let pairs = neg_cnt.min(pos_cnt);
+                        if pairs > 0 {
+                            for item in &rest[(i + pairs)..(i + neg_cnt)] {
+                                cancelled.push(item.clone());
+                            }
+                            for item in &rest[(i + neg_cnt + pairs)..j] {
+                                cancelled.push(item.clone());
+                            }
+                            i = j;
+                            continue;
+                        }
+                    }
+                    cancelled.push(rest[i].clone());
+                    i += 1;
+                }
+                rest = cancelled;
+            }
+
             if has_const && (!const_sum.is_zero() || rest.is_empty()) {
                 rest.push(rational_to_expr(const_sum));
             }
@@ -154,6 +257,7 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             // Propagate NaN / Infinity / ComplexInfinity before applying zero-annihilation! (P0-09)
             let has_nan = flat.iter().any(|e| e.contains_nan_or_zoo());
             let has_inf = flat.iter().any(|e| e.contains_infinity());
+            let has_limit = flat.iter().any(|e| e.contains_limit_node());
             let has_zero = flat.iter().any(|e| e.is_zero());
             if flat.iter().any(|e| matches!(e, Expr::Const(MathConst::NaN))) {
                 return Expr::Const(MathConst::NaN);
@@ -163,6 +267,11 @@ fn simplify_inner(expr: Expr, budget: &BudgetConfig, depth: usize, steps: &mut u
             }
             if has_nan {
                 return Expr::Const(MathConst::ComplexInfinity);
+            }
+            // Keep `0 * lim(...)` unevaluated so finite limits (`0 * lim_{t->0} t`) remain `0`,
+            // while infinite limits (`0 * lim_{t->oo} t`) are not prematurely folded to `0`!
+            if has_zero && has_limit {
+                return Expr::Mul(flat);
             }
 
             // Fold exact rational constants (careful: do NOT swallow Percent marker or exceed bit budget!)
@@ -643,7 +752,8 @@ fn mul_with_matrices(
                 },
                 scalar,
             ) => {
-                if rows.checked_mul(cols) != Some(data.len()) {
+                // Never distribute a matrix-valued factor (`A^17 * B` != `B * A^17`) as a scalar!
+                if scalar.is_matrix_valued() || rows.checked_mul(cols) != Some(data.len()) {
                     return None;
                 }
                 let s_nodes = scalar.node_count_capped(max_mat_nodes);
@@ -1138,7 +1248,73 @@ impl NumInterval {
     }
 }
 
-fn eval_interval_endpoint(e: &Expr, budget: &BudgetConfig) -> Option<Endpoint> {
+fn eval_exact_or_dec_rational(
+    e: &Expr,
+    budget: &BudgetConfig,
+    depth: usize,
+) -> Option<BigRational> {
+    if depth > budget.max_depth {
+        return None;
+    }
+    let d = depth + 1;
+    let check = |r: BigRational| -> Option<BigRational> {
+        if r.numer().bits() > budget.max_bigint_bits || r.denom().bits() > budget.max_bigint_bits {
+            None
+        } else {
+            Some(r)
+        }
+    };
+    match e {
+        Expr::Float(_, s) => check(decimal_str_to_rational(s)?),
+        Expr::Neg(inner) => check(-eval_exact_or_dec_rational(inner, budget, d)?),
+        Expr::Percent(inner) => check(
+            eval_exact_or_dec_rational(inner, budget, d)?
+                / BigRational::from_integer(BigInt::from(100)),
+        ),
+        Expr::Add(terms) => {
+            let mut sum = BigRational::zero();
+            for t in terms {
+                sum += eval_exact_or_dec_rational(t, budget, d)?;
+                if sum.numer().bits() > budget.max_bigint_bits
+                    || sum.denom().bits() > budget.max_bigint_bits
+                {
+                    return None;
+                }
+            }
+            Some(sum)
+        }
+        Expr::Mul(factors) => {
+            let mut prod = BigRational::one();
+            for f in factors {
+                prod *= eval_exact_or_dec_rational(f, budget, d)?;
+                if prod.numer().bits() > budget.max_bigint_bits
+                    || prod.denom().bits() > budget.max_bigint_bits
+                {
+                    return None;
+                }
+            }
+            Some(prod)
+        }
+        Expr::Div(a, b) => {
+            let va = eval_exact_or_dec_rational(a, budget, d)?;
+            let vb = eval_exact_or_dec_rational(b, budget, d)?;
+            if vb.is_zero() {
+                return None;
+            }
+            check(va / vb)
+        }
+        other => eval_exact_rational(other, budget, d),
+    }
+}
+
+fn eval_interval_endpoint(
+    e: &Expr,
+    budget: &BudgetConfig,
+    eb: &mut EvalBudget,
+) -> Option<Endpoint> {
+    if !eb.tick() {
+        return None;
+    }
     match e {
         Expr::Const(MathConst::Infinity) => Some(Endpoint::PosInf),
         Expr::Const(MathConst::NegInfinity) => Some(Endpoint::NegInf),
@@ -1149,10 +1325,12 @@ fn eval_interval_endpoint(e: &Expr, budget: &BudgetConfig) -> Option<Endpoint> {
             Some(Endpoint::PosInf)
         }
         _ => {
-            if let Some(r) = eval_exact_rational(e, budget, 0) {
+            // Convert exact rationals AND exact decimal floats (`Float(0.1, "0.1")` -> `1/10`)
+            // so `And(x >= 0.1, x <= 1/10)` never empties due to binary float rounding!
+            if let Some(r) = eval_exact_or_dec_rational(e, budget, 0) {
                 return Some(Endpoint::Exact(r));
             }
-            let f = eval_real_const(e)?;
+            let f = eval_real_const_budgeted(e, budget.max_depth, eb)?;
             if f.is_finite() {
                 Some(Endpoint::Approx(f))
             } else {
@@ -1162,12 +1340,20 @@ fn eval_interval_endpoint(e: &Expr, budget: &BudgetConfig) -> Option<Endpoint> {
     }
 }
 
-fn collect_interval_leaves(expr: &Expr, budget: &BudgetConfig, out: &mut Vec<NumInterval>) -> bool {
+fn collect_interval_leaves(
+    expr: &Expr,
+    budget: &BudgetConfig,
+    eb: &mut EvalBudget,
+    out: &mut Vec<NumInterval>,
+) -> bool {
+    if !eb.tick() {
+        return false;
+    }
     match expr {
         Expr::EmptySet => true,
         Expr::FiniteSet(elems) => {
             for e in elems {
-                let Some(ep) = eval_interval_endpoint(e, budget) else {
+                let Some(ep) = eval_interval_endpoint(e, budget, eb) else {
                     return false;
                 };
                 if !ep.is_finite() {
@@ -1191,8 +1377,8 @@ fn collect_interval_leaves(expr: &Expr, budget: &BudgetConfig, out: &mut Vec<Num
             right_open,
         } => {
             let (Some(s), Some(e)) = (
-                eval_interval_endpoint(start, budget),
-                eval_interval_endpoint(end, budget),
+                eval_interval_endpoint(start, budget, eb),
+                eval_interval_endpoint(end, budget, eb),
             ) else {
                 return false;
             };
@@ -1208,7 +1394,7 @@ fn collect_interval_leaves(expr: &Expr, budget: &BudgetConfig, out: &mut Vec<Num
         }
         Expr::Union(items) => items
             .iter()
-            .all(|it| collect_interval_leaves(it, budget, out)),
+            .all(|it| collect_interval_leaves(it, budget, eb, out)),
         _ => false,
     }
 }
@@ -1226,10 +1412,16 @@ fn intervals_to_set_expr(merged: &[NumInterval]) -> Expr {
     Expr::Union(merged.iter().map(|i| i.to_expr()).collect())
 }
 
-/// Canonicalize unions of real intervals/finite sets (e.g. `[0, 1) U {1}` -> `[0, 1]`, `[1, 1] U [2, 2]` -> `{1, 2}`)
-/// and closed/half-open degenerate intervals (`[x, x]` -> `{x}`, `[1, 1)` -> `EmptySet`).
-/// Leaves bare open `(a, b)` untouched so ordered pairs like `(3, 1)` are never collapsed to `EmptySet`.
-pub fn normalize_interval_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
+/// Canonicalize unions of real intervals/finite sets and closed/half-open degenerate intervals,
+/// sharing the caller's request-level `EvalBudget`.
+pub fn normalize_interval_set_budgeted(
+    expr: &Expr,
+    budget: &BudgetConfig,
+    eb: &mut EvalBudget,
+) -> Option<Expr> {
+    if !eb.tick() {
+        return None;
+    }
     if let Expr::Interval {
         start,
         end,
@@ -1253,11 +1445,16 @@ pub fn normalize_interval_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr
     }
 
     let mut ivs = Vec::new();
-    if !collect_interval_leaves(expr, budget, &mut ivs) {
+    if !collect_interval_leaves(expr, budget, eb, &mut ivs) {
         return None;
     }
     let merged = normalize_intervals(ivs);
     Some(intervals_to_set_expr(&merged))
+}
+
+pub fn normalize_interval_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
+    let mut eb = EvalBudget::from_config(budget, None);
+    normalize_interval_set_budgeted(expr, budget, &mut eb)
 }
 
 fn intersect_interval_lists(a: &[NumInterval], b: &[NumInterval]) -> Vec<NumInterval> {
@@ -1308,9 +1505,16 @@ fn normalize_intervals(mut ivs: Vec<NumInterval>) -> Vec<NumInterval> {
     merged
 }
 
-/// Convert a univariate inequality or conjunction of inequalities (including `|z|`) into a Set `Expr`
-/// (e.g., `-2 <= x <= 7` -> `[-2, 7]`, `1 <= |z| <= 3/2` -> `[-3/2, -1] U [1, 3/2]`, `|x| = 1` -> `{-1, 1}`).
-pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
+/// Convert a univariate inequality or conjunction of inequalities (including `|z|`) into a Set `Expr`,
+/// sharing the request-level `EvalBudget` so relation comparison can never bypass step limits!
+pub fn relation_to_set_budgeted(
+    expr: &Expr,
+    budget: &BudgetConfig,
+    eb: &mut EvalBudget,
+) -> Option<Expr> {
+    if !eb.tick() {
+        return None;
+    }
     let unwrapped = expr.unwrap_undefined_funcs();
     let free = unwrapped.free_symbols();
     if free.len() != 1 {
@@ -1327,16 +1531,25 @@ pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
     let mut current: Vec<NumInterval> = vec![NumInterval::full_line()];
 
     for rel in rels {
-        let ivs = single_relation_to_intervals(rel, &var, budget)?;
+        let ivs = single_relation_to_intervals(rel, &var, budget, eb)?;
         current = intersect_interval_lists(&current, &ivs);
     }
 
     Some(intervals_to_set_expr(&current))
 }
 
+pub fn relation_to_set(expr: &Expr, budget: &BudgetConfig) -> Option<Expr> {
+    let mut eb = EvalBudget::from_config(budget, None);
+    relation_to_set_budgeted(expr, budget, &mut eb)
+}
+
 /// Prove whether a list of piecewise branch conditions (with at most one terminal `None` fallback)
 /// are pairwise disjoint on the real line (fixes P1-16 while preserving valid disjoint reordering!).
-pub fn conditions_pairwise_disjoint(conds: &[Option<&Expr>], budget: &BudgetConfig) -> bool {
+pub fn conditions_pairwise_disjoint(
+    conds: &[Option<&Expr>],
+    budget: &BudgetConfig,
+    eb: &mut EvalBudget,
+) -> bool {
     // An `otherwise` (None) branch MUST remain terminal so it cannot shadow earlier branches!
     if conds.len() >= 2 && conds[..conds.len() - 1].iter().any(|c| c.is_none()) {
         return false;
@@ -1349,6 +1562,9 @@ pub fn conditions_pairwise_disjoint(conds: &[Option<&Expr>], budget: &BudgetConf
     let mut common_var: Option<String> = None;
     let mut lists: Vec<Vec<NumInterval>> = Vec::with_capacity(explicit.len());
     for cond in explicit {
+        if !eb.tick() {
+            return false;
+        }
         let unwrapped = cond.unwrap_undefined_funcs();
         let free = unwrapped.free_symbols();
         if free.len() != 1 {
@@ -1367,7 +1583,7 @@ pub fn conditions_pairwise_disjoint(conds: &[Option<&Expr>], budget: &BudgetConf
         };
         let mut current: Vec<NumInterval> = vec![NumInterval::full_line()];
         for rel in rels {
-            let Some(ivs) = single_relation_to_intervals(rel, &var, budget) else {
+            let Some(ivs) = single_relation_to_intervals(rel, &var, budget, eb) else {
                 return false;
             };
             current = intersect_interval_lists(&current, &ivs);
@@ -1402,36 +1618,39 @@ fn single_relation_to_intervals(
     rel: &Expr,
     var: &str,
     budget: &BudgetConfig,
+    eb: &mut EvalBudget,
 ) -> Option<Vec<NumInterval>> {
+    if !eb.tick() {
+        return None;
+    }
     let Expr::Relation { op, lhs, rhs } = rel else {
         return None;
     };
 
     // Case 1: Direct `|var| op const` or `const op |var|`
-    if let Some(ivs) = match_abs_var_relation(*op, lhs, rhs, var, budget) {
+    if let Some(ivs) = match_abs_var_relation(*op, lhs, rhs, var, budget, eb) {
         return Some(ivs);
     }
-    if let Some(ivs) = match_abs_var_relation(op.flip(), rhs, lhs, var, budget) {
+    if let Some(ivs) = match_abs_var_relation(op.flip(), rhs, lhs, var, budget, eb) {
         return Some(ivs);
     }
 
     // Case 2: Exact structural affine extraction `a * var + b op 0`.
-    // Preserves exact `BigRational` bounds so `2^53 < x < 2^53 + 1` never collapses!
+    // Preserves exact `BigRational` (including decimal `0.1` -> `1/10`) bounds!
     let diff = Expr::Add(vec![(**lhs).clone(), Expr::Neg(Box::new((**rhs).clone()))]);
     let (a_expr_raw, b_expr_raw) = extract_affine(&diff, var, 0, budget)?;
     let a_expr = simplify_basic(a_expr_raw, budget);
     let b_expr = simplify_basic(b_expr_raw, budget);
-    let (slope_neg, bound) = if let Some(ra) = eval_exact_rational(&a_expr, budget, 0) {
+    let (slope_neg, bound) = if let Some(ra) = eval_exact_or_dec_rational(&a_expr, budget, 0) {
         if ra.is_zero() {
-            // Degenerate constant relation (e.g. `x = x` inside `And(x > 0, x = x)`)
-            let b_ep = eval_interval_endpoint(&b_expr, budget)?;
+            let b_ep = eval_interval_endpoint(&b_expr, budget, eb)?;
             return if eval_constant_relation(*op, &b_ep)? {
                 Some(vec![NumInterval::full_line()])
             } else {
                 Some(vec![])
             };
         }
-        let b_ep = if let Some(rb) = eval_exact_rational(&b_expr, budget, 0) {
+        let b_ep = if let Some(rb) = eval_exact_or_dec_rational(&b_expr, budget, 0) {
             let root = -rb / &ra;
             if root.numer().bits() > budget.max_bigint_bits
                 || root.denom().bits() > budget.max_bigint_bits
@@ -1440,7 +1659,7 @@ fn single_relation_to_intervals(
             }
             Endpoint::Exact(root)
         } else {
-            let intercept = eval_real_const(&b_expr)?;
+            let intercept = eval_real_const_budgeted(&b_expr, budget.max_depth, eb)?;
             let slope = ra.to_f64()?;
             if !intercept.is_finite() || !slope.is_finite() || slope == 0.0 {
                 return None;
@@ -1453,8 +1672,8 @@ fn single_relation_to_intervals(
         };
         (ra.is_negative(), b_ep)
     } else {
-        let slope = eval_real_const(&a_expr)?;
-        let intercept = eval_real_const(&b_expr)?;
+        let slope = eval_real_const_budgeted(&a_expr, budget.max_depth, eb)?;
+        let intercept = eval_real_const_budgeted(&b_expr, budget.max_depth, eb)?;
         if !slope.is_finite() || !intercept.is_finite() || slope.abs() < 1e-12 {
             return None;
         }
@@ -1552,6 +1771,7 @@ fn match_abs_var_relation(
     rhs: &Expr,
     var: &str,
     budget: &BudgetConfig,
+    eb: &mut EvalBudget,
 ) -> Option<Vec<NumInterval>> {
     let Expr::Func {
         kind: FuncKind::Abs,
@@ -1566,7 +1786,7 @@ fn match_abs_var_relation(
     if !matches!(&args[0], Expr::Symbol(s) if s == var) {
         return None;
     }
-    let c = eval_interval_endpoint(rhs, budget)?;
+    let c = eval_interval_endpoint(rhs, budget, eb)?;
     if !c.is_finite() {
         return None;
     }

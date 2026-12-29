@@ -42,13 +42,12 @@ impl PyMathExpr {
             return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
         }
         if other.is_instance_of::<PyInt>() && !other.is_instance_of::<PyBool>() {
-            if let Ok(s) = other.str() {
-                if let Ok(bi) = s.to_string().parse::<BigInt>() {
-                    let a = self.inner.clone();
-                    let b = Expr::Int(bi);
-                    return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
-                }
+            if let Ok(bi) = py_int_to_bigint(other, cfg.budget.max_bigint_bits) {
+                let a = self.inner.clone();
+                let b = Expr::Int(bi);
+                return py.allow_threads(|| expr_eq(&a, &b, &cfg, 0));
             }
+            return false;
         }
         if let Ok(f) = other.extract::<f64>() {
             let a = self.inner.clone();
@@ -325,6 +324,29 @@ fn py_to_parsed_items(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> PyResult
     Ok(vec![py_single_to_parsed_item(obj, budget)?])
 }
 
+/// Extract an exact `BigInt` from a Python `int` (or `int` subclass) by invoking the built-in
+/// `int.bit_length` and `int.to_bytes` descriptors directly — immune to subclass overrides and
+/// CPython's 4,300-digit decimal string limit!
+fn py_int_to_bigint(obj: &Bound<'_, PyAny>, max_bits: u64) -> PyResult<BigInt> {
+    if let Ok(v) = obj.extract::<i64>() {
+        return Ok(BigInt::from(v));
+    }
+    let py = obj.py();
+    let int_type = py.get_type::<PyInt>();
+    let bit_len: usize = int_type.call_method1("bit_length", (obj,))?.extract()?;
+    if (bit_len as u64) > max_bits {
+        return Err(PyValueError::new_err(
+            "integer exceeds max_bigint_bits budget",
+        ));
+    }
+    let byte_len = (bit_len + 8) / 8;
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("signed", true)?;
+    let py_bytes = int_type.call_method("to_bytes", (obj, byte_len, "big"), Some(&kwargs))?;
+    let raw: &[u8] = py_bytes.extract()?;
+    Ok(BigInt::from_signed_bytes_be(raw))
+}
+
 fn py_single_to_parsed_item(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> PyResult<ParsedItem> {
     if let Ok(expr) = obj.extract::<PyRef<'_, PyMathExpr>>() {
         return Ok(ParsedItem::Expr(expr.inner.clone()));
@@ -332,22 +354,8 @@ fn py_single_to_parsed_item(obj: &Bound<'_, PyAny>, budget: &BudgetConfig) -> Py
     if let Ok(s) = obj.extract::<String>() {
         return Ok(ParsedItem::Str(s));
     }
-    // Preserve arbitrary-precision Python `int` via exact binary representation (bypasses `__str__` overrides
-    // and CPython's 4,300-digit decimal string limit while respecting `max_bigint_bits`!).
     if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
-        if let Ok(v) = obj.extract::<i64>() {
-            return Ok(ParsedItem::Expr(Expr::int(v)));
-        }
-        let bit_len: usize = obj.call_method0("bit_length")?.extract()?;
-        if (bit_len as u64) > budget.max_bigint_bits {
-            return Err(PyValueError::new_err("integer exceeds max_bigint_bits budget"));
-        }
-        let byte_len = (bit_len + 8) / 8;
-        let kwargs = pyo3::types::PyDict::new(obj.py());
-        kwargs.set_item("signed", true)?;
-        let py_bytes = obj.call_method("to_bytes", (byte_len, "big"), Some(&kwargs))?;
-        let raw: &[u8] = py_bytes.extract()?;
-        let bi = BigInt::from_signed_bytes_be(raw);
+        let bi = py_int_to_bigint(obj, budget.max_bigint_bits)?;
         return Ok(ParsedItem::Expr(Expr::Int(bi)));
     }
     if obj.is_instance_of::<pyo3::types::PyFloat>() {

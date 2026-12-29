@@ -242,6 +242,30 @@ pub fn eval_real_const_budgeted(
     eval_real_budgeted(expr, &empty, 0, max_depth, budget)
 }
 
+/// Extract the exponent `u` from `exp(u)` or `exp(u)^k` (`u * k`) so products like
+/// `exp(-800) * exp(400)^2` combine exponents before overflowing/underflowing!
+fn extract_exp_exponent(expr: &Expr) -> Option<Expr> {
+    match expr {
+        Expr::Func {
+            kind: FuncKind::Exp,
+            args,
+        } if args.len() == 1 => Some(args[0].clone()),
+        Expr::Pow(base, exp) => {
+            if let Expr::Func {
+                kind: FuncKind::Exp,
+                args,
+            } = base.as_ref()
+            {
+                if args.len() == 1 {
+                    return Some(Expr::Mul(vec![args[0].clone(), (**exp).clone()]));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub fn eval_real(
     expr: &Expr,
     env: &HashMap<String, f64>,
@@ -307,24 +331,18 @@ pub fn eval_real_budgeted(
             }
         }
         Expr::Mul(v) => {
-            // Combine `exp(a) * exp(b)` exponents in log space so `exp(-800) * exp(400) * exp(400)` = `1`
+            // Combine `exp(a) * exp(b)^k` exponents in log space so `exp(-800) * exp(400)^2` = `1`
             // instead of silently underflowing `exp(-800)` to `0.0`!
             let mut prod = 1.0;
             let mut exp_sum = 0.0;
             let mut has_exp = false;
             let mut had_inf = false;
             for a in v {
-                if let Expr::Func {
-                    kind: FuncKind::Exp,
-                    args,
-                } = a
-                {
-                    if args.len() == 1 {
-                        let e_arg = eval_real_budgeted(&args[0], env, d, max_depth, budget)?;
-                        exp_sum += e_arg;
-                        has_exp = true;
-                        continue;
-                    }
+                if let Some(e_expr) = extract_exp_exponent(a) {
+                    let e_arg = eval_real_budgeted(&e_expr, env, d, max_depth, budget)?;
+                    exp_sum += e_arg;
+                    has_exp = true;
+                    continue;
                 }
                 let x = eval_real_budgeted(a, env, d, max_depth, budget)?;
                 if x.is_infinite() {
@@ -601,8 +619,22 @@ pub fn eval_complex_budgeted(
         }
         Expr::Mul(v) => {
             let mut p = Complex64::new(1.0, 0.0);
+            let mut exp_sum = Complex64::new(0.0, 0.0);
+            let mut has_exp = false;
             for a in v {
+                if let Some(e_expr) = extract_exp_exponent(a) {
+                    exp_sum += eval_complex_budgeted(&e_expr, env, d, max_depth, budget)?;
+                    has_exp = true;
+                    continue;
+                }
                 p *= eval_complex_budgeted(a, env, d, max_depth, budget)?;
+            }
+            if has_exp {
+                let ev = exp_sum.exp();
+                if !ev.re.is_finite() || !ev.im.is_finite() {
+                    return None;
+                }
+                p *= ev;
             }
             p
         }
@@ -1008,10 +1040,34 @@ fn eval_dual_budgeted(
         }
         Expr::Mul(factors) => {
             let mut acc = Dual::constant(1.0);
+            let mut exp_sum = Dual::constant(0.0);
+            let mut has_exp = false;
             for f in factors {
+                if let Some(e_expr) = extract_exp_exponent(f) {
+                    let e_dual = try_dual!(eval_dual_budgeted(
+                        &e_expr, diff_var, env, d, max_depth, budget
+                    ));
+                    exp_sum.v += e_dual.v;
+                    exp_sum.d += e_dual.d;
+                    has_exp = true;
+                    continue;
+                }
                 let a = try_dual!(eval_dual_budgeted(f, diff_var, env, d, max_depth, budget));
                 let nv = acc.v * a.v;
                 let nd = acc.d * a.v + acc.v * a.d;
+                acc = Dual { v: nv, d: nd };
+            }
+            if has_exp {
+                let ev = exp_sum.v.exp();
+                if !ev.is_finite() {
+                    return DualEval::NonDiff;
+                }
+                let ed = Dual {
+                    v: ev,
+                    d: ev * exp_sum.d,
+                };
+                let nv = acc.v * ed.v;
+                let nd = acc.d * ed.v + acc.v * ed.d;
                 acc = Dual { v: nv, d: nd };
             }
             acc
@@ -1481,6 +1537,19 @@ pub fn eval_definite_integral_real_budgeted(
     let lo = eval_real_budgeted(lo_expr, env, depth, max_depth, budget)?;
     let hi = eval_real_budgeted(hi_expr, env, depth, max_depth, budget)?;
     if lo == hi {
+        // Guard against exact bounds collapsing in f64 (e.g. `[2^53, 2^53 + 1]`):
+        // if both bounds are exact rationals and differ, do NOT return 0!
+        if lo_expr.free_symbols().is_empty() && hi_expr.free_symbols().is_empty() {
+            let bcfg = BudgetConfig::default();
+            if let (Some(r_lo), Some(r_hi)) = (
+                eval_exact_rational(lo_expr, &bcfg, 0),
+                eval_exact_rational(hi_expr, &bcfg, 0),
+            ) {
+                if r_lo != r_hi {
+                    return None;
+                }
+            }
+        }
         return Some(0.0);
     }
     let (a, b, sign) = if lo <= hi {
@@ -1619,10 +1688,15 @@ pub fn eval_limit_real_budgeted(
         let run_inf_seq = |base: f64, ratio: f64, local: &mut HashMap<String, f64>, budget: &mut EvalBudget| -> Option<f64> {
             let mut vals = Vec::with_capacity(9);
             let mut x = base;
+            let mut invalid_tail = 0usize;
             for _ in 0..9 {
-                if let Some(v) = eval_at(local, sgn * x, budget) {
-                    if v.is_finite() {
+                match eval_at(local, sgn * x, budget) {
+                    Some(v) if v.is_finite() => {
                         vals.push(v);
+                        invalid_tail = 0;
+                    }
+                    _ => {
+                        invalid_tail += 1;
                     }
                 }
                 x *= ratio;
@@ -1630,11 +1704,15 @@ pub fn eval_limit_real_budgeted(
                     break;
                 }
             }
+            // Reject if the farthest samples toward infinity are undefined (e.g. `sign(sqrt(2000-x))`)
+            if invalid_tail >= 2 {
+                return None;
+            }
             extrapolate_sequence(&vals)
         };
         let a = run_inf_seq(13.7, 3.713, &mut local, budget)?;
         let b = run_inf_seq(19.3, 4.197, &mut local, budget)?;
-        return agree_limits(a, b);
+        return agree_limits(a, b, 1e-4);
     }
 
     let one_sided = |local: &mut HashMap<String, f64>, side: f64, budget: &mut EvalBudget| -> Option<f64> {
@@ -1677,7 +1755,7 @@ pub fn eval_limit_real_budgeted(
         // Two incommensurate ratios prevent aliasing oscillatory limits like `cos(2*pi/x)`!
         let a = run_seq(0.1171, 0.2737, local, budget)?;
         let b = run_seq(0.0813, 0.3119, local, budget)?;
-        let agreed = agree_limits(a, b)?;
+        let agreed = agree_limits(a, b, 1e-4)?;
         // Never classify a function with a finite value at `pt` (e.g. `1/(x^2 + 10^{-20})` at `x=0`) as +/-infinity!
         if agreed.is_infinite() {
             if let Some(at_pt) = eval_at(local, pt, budget) {
@@ -1693,15 +1771,16 @@ pub fn eval_limit_real_budgeted(
         LimitDir::Plus => one_sided(&mut local, 1.0, budget),
         LimitDir::Minus => one_sided(&mut local, -1.0, budget),
         LimitDir::Both => {
-            // For two-sided limits, BOTH left and right MUST exist and agree! (P1-13)
+            // For two-sided limits, BOTH left and right MUST exist and agree tightly
+            // (tight 1e-7 relative tolerance rejects jump discontinuities like `100000 + sign(x)`!)
             let r = one_sided(&mut local, 1.0, budget)?;
             let l = one_sided(&mut local, -1.0, budget)?;
-            agree_limits(l, r)
+            agree_limits(l, r, 1e-7)
         }
     }
 }
 
-fn agree_limits(a: f64, b: f64) -> Option<f64> {
+fn agree_limits(a: f64, b: f64, rel_tol: f64) -> Option<f64> {
     if a.is_infinite() && b.is_infinite() {
         return if a.signum() == b.signum() {
             Some(a)
@@ -1717,7 +1796,7 @@ fn agree_limits(a: f64, b: f64) -> Option<f64> {
     }
     // Use scale-relative tolerance (never average opposite-sign +/-1e-5 into 0!) and overflow-safe mean!
     let mag = a.abs().max(b.abs());
-    let tol = (1e-4 * mag).max(1e-9);
+    let tol = (rel_tol * mag).max(1e-9);
     if (a - b).abs() <= tol {
         let mid = a + 0.5 * (b - a);
         if mid.is_finite() { Some(mid) } else { None }
