@@ -624,4 +624,31 @@ fn test_astra_round6_regressions() {
     assert!(t_bar.elapsed().as_millis() < 200);
     let tight_align = BudgetConfig { max_ast_nodes: 6, ..bcfg };
     assert!(parse_latex_expr(r"\begin{aligned}x=1\\y=2\end{aligned}", &tight_align).is_err());
+
+    // Round-8 diff regressions:
+    // 1. Sqrt threshold scale (`sqrt((100-x)^2)` != `100-x`)
+    let sq_100 = parse_latex_expr(r"\sqrt{(100-x)^2}", &bcfg).unwrap();
+    let lin_100 = parse_latex_expr("100-x", &bcfg).unwrap();
+    assert!(!expr_eq(&sq_100, &lin_100, &vcfg, 0));
+
+    // 2. Subscript product `m\cdot u` must NOT collide with Greek `\mu`
+    let sub_mu_prod = parse_latex_expr(r"x^{2}_{m\cdot u}", &bcfg).unwrap();
+    let sub_greek_mu = parse_latex_expr(r"x^{2}_{\mu}", &bcfg).unwrap();
+    assert_ne!(sub_mu_prod, sub_greek_mu);
+    assert!(!expr_eq(&sub_mu_prod, &sub_greek_mu, &vcfg, 0));
+
+    // 3. Live deadline check inside `EvalBudget::is_exhausted()` for limits
+    let mut expired_eb = crate::config::EvalBudget::unlimited_steps(100);
+    expired_eb.deadline = Some(std::time::Instant::now());
+    let lim_const = Expr::Limit {
+        var: "x".into(),
+        point: Box::new(Expr::int(0)),
+        dir: LimitDir::Plus,
+        body: Box::new(Expr::int(1)),
+    };
+    assert_eq!(
+        crate::numeric::eval_real_const_budgeted(&lim_const, 64, &mut expired_eb),
+        None
+    );
+    assert!(expired_eb.timed_out);
 }

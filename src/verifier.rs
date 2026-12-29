@@ -1977,13 +1977,20 @@ fn collect_ast_threshold_scale(expr: &Expr, in_threshold: bool, depth: usize) ->
             .iter()
             .map(|x| collect_ast_threshold_scale(x, in_threshold, d))
             .fold(0.0, f64::max),
-        Expr::Div(a, b) | Expr::Pow(a, b) => collect_ast_threshold_scale(a, in_threshold, d)
+        Expr::Div(a, b) => collect_ast_threshold_scale(a, in_threshold, d)
             .max(collect_ast_threshold_scale(b, in_threshold, d)),
+        Expr::Pow(a, b) => {
+            // Non-integer / fractional powers (`((100-x)^2)^(1/2)`) create branch/sign thresholds!
+            let non_int_exp = !matches!(b.as_ref(), Expr::Int(_));
+            collect_ast_threshold_scale(a, in_threshold || non_int_exp, d)
+                .max(collect_ast_threshold_scale(b, in_threshold, d))
+        }
         Expr::Func {
             kind:
                 FuncKind::Max
                 | FuncKind::Min
                 | FuncKind::Abs
+                | FuncKind::Sqrt
                 | FuncKind::Floor
                 | FuncKind::Ceil
                 | FuncKind::Mod

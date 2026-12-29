@@ -65,7 +65,13 @@ impl<'a> Parser<'a> {
                 let full_name = format!("{}_{}", name, sub_expr);
                 Ok(Expr::Symbol(full_name))
             }
-            Expr::Mul(factors) if factors.iter().all(|f| matches!(f, Expr::Symbol(_))) => {
+            // Only concatenate uppercase geometric vertex labels (`S_{MBCN}` -> `S_MBCN`);
+            // preserve general lowercase/Greek products (`x_{m \cdot u}`) as structured `__sub_x` args!
+            Expr::Mul(factors)
+                if factors.iter().all(|f| {
+                    matches!(f, Expr::Symbol(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_uppercase())
+                }) =>
+            {
                 let joined: String = factors
                     .iter()
                     .filter_map(|f| match f {
@@ -762,47 +768,23 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Const(MathConst::I));
                 }
 
-                // Optional subscript: `a_3`, `a_{37}`, `S_{MBCN}`, `F_{n-k-1}`
+                // Optional subscript: `a_3`, `a_{37}`, `S_{MBCN}`, `F_{n-k-1}`, `x_{m\cdot u}`
                 if matches!(self.peek(), Some(Token::Underscore)) {
                     self.next();
                     let sub_expr = self.parse_script_arg()?;
-                    self.bump_node()?;
-                    match &sub_expr {
-                        Expr::Int(_) | Expr::Symbol(_) => {
-                            let full_name = format!("{}_{}", name, sub_expr);
-                            // Check if followed by `(args)` like `f_1(x)`
-                            if matches!(self.peek(), Some(Token::LParen))
-                                && is_likely_function_name(&name)
-                            {
-                                let args = self.parse_paren_arg_list()?;
-                                return Ok(Expr::UndefinedFunc {
-                                    name: full_name,
-                                    args,
-                                });
-                            }
-                            return Ok(Expr::Symbol(full_name));
-                        }
-                        Expr::Mul(factors)
-                            if factors.iter().all(|f| matches!(f, Expr::Symbol(_))) =>
+                    let built = self.build_subscript_expr(name.clone(), sub_expr)?;
+                    if let Expr::Symbol(full_name) = &built {
+                        if matches!(self.peek(), Some(Token::LParen))
+                            && is_likely_function_name(&name)
                         {
-                            // e.g. `S_{MBCN}` -> `S_MBCN`
-                            let joined: String = factors
-                                .iter()
-                                .filter_map(|f| match f {
-                                    Expr::Symbol(s) => Some(s.as_str()),
-                                    _ => None,
-                                })
-                                .collect();
-                            return Ok(Expr::Symbol(format!("{}_{}", name, joined)));
-                        }
-                        _ => {
-                            // Dynamic expression subscript like `F_{n-k-1}`!
+                            let args = self.parse_paren_arg_list()?;
                             return Ok(Expr::UndefinedFunc {
-                                name: format!("__sub_{}", name),
-                                args: vec![sub_expr],
+                                name: full_name.clone(),
+                                args,
                             });
                         }
                     }
+                    return Ok(built);
                 }
 
                 // Undefined function call like `f(x)`, `p(8)`, `W(n)`, `q(-1)`

@@ -615,6 +615,14 @@ def test_astra_round6_regressions():
     # Outer additive constant does not trigger hyperbolic overflow
     assert V(r"1000 + \tanh(x)", r"1000 + \frac{\sinh(x)}{\cosh(x)}") is True
 
+    # Round-8 diff regressions:
+    assert V(r"\sqrt{(100-x)^2}", "100-x") is False
+    assert verify(L("12"), parse(r"$\boxed{1,200}\%$")) is True
+    assert verify(L("0.5"), parse(r"$\boxed{x=50}\%$")) is True
+    assert verify(L("42"), parse(r"\boxed{broken \boxed{\boxed{42}}")) is True
+    assert V(r"x^{2}_{m\cdot u}", r"x^{2}_{\mu}") is False
+
+
 
 
 

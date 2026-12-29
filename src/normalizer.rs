@@ -292,12 +292,25 @@ pub fn extract_boxed_content(text: &str, mode: BoxedMode) -> String {
                     && (after.starts_with("\\%") || after.starts_with('%'));
                 let content_owned;
                 let content = if has_trailing_pct {
-                    // Wrap compound expressions (`\boxed{1+2}\%` -> `(1+2)\% = 0.03`, not `1+2\% = 1.02`)!
-                    content_owned = if raw_content
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'.')
-                    {
+                    // Wrap only compound arithmetic (`\boxed{1+2}\%` -> `(1+2)\%`),
+                    // keep plain/thousands numbers unparenthesized (`\boxed{1,200}\%` -> `1,200\%`),
+                    // and apply `%` to the RHS of assignments (`\boxed{x=50}\%` -> `x=50\%`)!
+                    let is_simple_atom = |s: &str| -> bool {
+                        let t = s.trim();
+                        !t.is_empty()
+                            && t.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b',')
+                    };
+                    content_owned = if is_simple_atom(raw_content) {
                         format!("{}\\%", raw_content)
+                    } else if let Some(eq_idx) = raw_content.rfind('=') {
+                        let lhs = &raw_content[..=eq_idx];
+                        let rhs = raw_content[eq_idx + 1..].trim();
+                        if is_simple_atom(rhs) {
+                            format!("{}{}\\%", lhs, rhs)
+                        } else {
+                            format!("{}({})\\%", lhs, rhs)
+                        }
                     } else {
                         format!("({})\\%", raw_content)
                     };

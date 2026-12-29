@@ -153,7 +153,7 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
     let mut func_arg_depth: usize = 0;
     // Lazy O(n) brace-matching table + standalone-'i' prefix sums so repeated wrappers stay strictly O(n)
     let mut brace_table: Option<Vec<usize>> = None;
-    let mut standalone_i_prefix: Option<Vec<u32>> = None;
+    let mut standalone_i_prefix: Option<Vec<usize>> = None;
     let find_brace = |open: usize, brace_table: &mut Option<Vec<usize>>| -> Option<usize> {
         if n <= 64 {
             return crate::normalizer::find_matching_brace(bytes, open, n);
@@ -394,14 +394,14 @@ pub fn tokenize(input: &str, budget: &BudgetConfig, plain_mode: bool) -> Result<
                                         has_standalone_i
                                     } else {
                                         let pref = standalone_i_prefix.get_or_insert_with(|| {
-                                            let mut p = vec![0u32; n + 1];
+                                            let mut p = vec![0usize; n + 1];
                                             for idx in 0..n {
                                                 let hit = bytes[idx] == b'i'
                                                     && !(idx > 0
                                                         && bytes[idx - 1].is_ascii_alphabetic())
                                                     && !(idx + 1 < n
                                                         && bytes[idx + 1].is_ascii_alphabetic());
-                                                p[idx + 1] = p[idx] + u32::from(hit);
+                                                p[idx + 1] = p[idx] + usize::from(hit);
                                             }
                                             p
                                         });

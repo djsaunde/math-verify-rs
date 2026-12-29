@@ -183,8 +183,8 @@ impl EvalBudget {
     }
 
     #[inline]
-    pub fn is_exhausted(&self) -> bool {
-        self.exhausted || self.timed_out
+    pub fn is_exhausted(&mut self) -> bool {
+        self.exhausted || self.is_timed_out()
     }
 
     #[inline]

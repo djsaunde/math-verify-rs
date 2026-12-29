@@ -535,10 +535,10 @@ fn scan_raw_boxed<'a>(pred: &'a str) -> Option<RawLatexAtom<'a>> {
                             }
                             last_balanced_end = Some(i + 1);
                         } else {
-                            if inner_first_start.is_none() {
-                                inner_first_start = Some(cmd_start);
-                            }
-                            inner_last_end = Some(i + 1);
+                            inner_first_start =
+                                Some(inner_first_start.map_or(cmd_start, |s| s.min(cmd_start)));
+                            inner_last_end =
+                                Some(inner_last_end.map_or(i + 1, |e| e.max(i + 1)));
                         }
                     }
                 }
