@@ -398,6 +398,24 @@ pub fn eval_real_budgeted(
             }
         }
         Expr::Div(a, b) => {
+            // Avoid spurious `inf / inf` overflow on `sinh(u) / cosh(u)` (exact identity `tanh(u)`!)
+            if let (
+                Expr::Func {
+                    kind: FuncKind::Sinh,
+                    args: a_args,
+                },
+                Expr::Func {
+                    kind: FuncKind::Cosh,
+                    args: b_args,
+                },
+            ) = (a.as_ref(), b.as_ref())
+            {
+                if a_args.len() == 1 && b_args.len() == 1 && a_args[0] == b_args[0] {
+                    let u = eval_real_budgeted(&a_args[0], env, d, max_depth, budget)?;
+                    let t = u.tanh();
+                    return if t.is_finite() { Some(t) } else { None };
+                }
+            }
             let va = eval_real_budgeted(a, env, d, max_depth, budget)?;
             let vb = eval_real_budgeted(b, env, d, max_depth, budget)?;
             if vb == 0.0 {
@@ -418,8 +436,17 @@ pub fn eval_real_budgeted(
             let va = eval_real_budgeted(a, env, d, max_depth, budget)?;
             let vb = eval_real_budgeted(b, env, d, max_depth, budget)?;
             let res = safe_pow_f64(va, vb);
-            if res.is_none() && va.is_finite() && vb.is_finite() && va.abs() > 1.0 && vb > 0.0 {
-                if va.abs().powf(vb).is_infinite() {
+            // Only flag `overflowed` when the power is real-domain valid (positive base or integer exp)
+            // and overflows for either `|va| > 1, vb > 0` or `0 < |va| < 1, vb < 0`!
+            if res.is_none()
+                && va.is_finite()
+                && vb.is_finite()
+                && (va > 0.0 || (va < 0.0 && vb.fract() == 0.0))
+            {
+                let mag = va.abs();
+                if ((mag > 1.0 && vb > 0.0) || (mag > 0.0 && mag < 1.0 && vb < 0.0))
+                    && mag.powf(vb).is_infinite()
+                {
                     budget.overflowed = true;
                 }
             }

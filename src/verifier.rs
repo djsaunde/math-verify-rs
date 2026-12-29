@@ -1862,14 +1862,14 @@ fn probe_symbolic_equivalence(
         let mut raw_scales = Vec::new();
         collect_ast_threshold_scales(gold, false, 0, &mut max_threshold_scale, &mut raw_scales);
         collect_ast_threshold_scales(pred, false, 0, &mut max_threshold_scale, &mut raw_scales);
-        // Keep up to 3 smallest sufficiently separated scales PLUS the unconditional max scale
-        // so both `[50, 800, 1600, 3200, 6400]` (needs 50 & 6400) and `[810, 1000]` (needs 1000) are covered!
+        // Keep up to 15 smallest sufficiently separated scales PLUS the unconditional max scale
+        // so multi-threshold expressions (e.g. `[50, 800, 1600, 3200, 6400]`) never drop breakpoints!
         raw_scales.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mut distinct_scales: Vec<f64> = Vec::new();
         for sc in raw_scales {
-            if sc >= 12.0 && distinct_scales.last().is_none_or(|&prev| sc > prev * 1.25) {
+            if sc >= 12.0 && distinct_scales.last().is_none_or(|&prev| sc > prev * 1.15) {
                 distinct_scales.push(sc);
-                if distinct_scales.len() >= 3 {
+                if distinct_scales.len() >= 15 {
                     break;
                 }
             }
@@ -1912,11 +1912,7 @@ fn probe_symbolic_equivalence(
                     valid_real += 1;
                 }
                 (Some(_), None) | (None, Some(_)) => {
-                    // On extra large-scale probes, skip ONLY when `f64` positively overflowed
-                    // (`eb.overflowed == true`), never suppressing real-domain mismatches (`sqrt(<0)`)!
-                    if s_idx >= base_samples && eb.overflowed {
-                        continue;
-                    }
+                    // Fail closed on ALL asymmetric real failures (domain errors AND overflows like `max(1,|x|-2048)^2048` vs `1`)!
                     domain_mismatch += 1;
                     if domain_mismatch >= 2 {
                         return false;

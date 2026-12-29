@@ -638,6 +638,15 @@ def test_astra_round6_regressions():
     poly_p = r"(x^2/8 - 50)(x^2/4 - 6400)(x^2 + 800)(x^2 + 1600)(x^2 + 3200)"
     assert V(rf"\sqrt{{{poly_p}}}^2", poly_p) is False
 
+    # Round-12 diff regressions: fail-closed asymmetric overflow, 5-scale breakpoints, negative-base Pow
+    assert V(
+        r"\max(50, \min(800, x), \min(x - 1600, 6400 - x))",
+        r"\max(50, \min(800, x), \min(x - 3200, 6400 - x))",
+    ) is False
+    assert V(r"\max(1, |x| - 2048)^{2048}", "1") is False
+    assert V(r"(-2)^{1024.5 \min(1, \max(0, |x| - 1024.5))}", "1") is False
+
+
 
 
 
