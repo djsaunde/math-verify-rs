@@ -1853,21 +1853,25 @@ fn probe_symbolic_equivalence(
     // while `\overline{x} == x` is still rejected over C!
     let force_complex = contains_complex_only_op(gold) || contains_complex_only_op(pred);
 
-    // Phase A: 12 independent real probes + targeted probes for every distinct AST threshold scale!
+    // Phase A: 12 independent real probes + targeted probes for max threshold scale & distinct smaller scales!
     if !force_complex {
         let mut valid_real = 0usize;
         let mut domain_mismatch = 0usize;
         let base_samples = if !int_bound_vars.is_empty() { 8 } else { 12 };
-        let has_exp_hyp = contains_exp_or_hyperbolic(gold, 0) || contains_exp_or_hyperbolic(pred, 0);
-        let max_extra_scale = if has_exp_hyp { 250.0 } else { 1e4 };
+        let has_overflowable_exp_hyp =
+            contains_overflowable_exp_hyp(gold, 0) || contains_overflowable_exp_hyp(pred, 0);
+        let mut max_threshold_scale = 0.0_f64;
         let mut raw_scales = Vec::new();
-        collect_ast_threshold_scales(gold, false, 0, max_extra_scale, &mut raw_scales);
-        collect_ast_threshold_scales(pred, false, 0, max_extra_scale, &mut raw_scales);
-        raw_scales.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        // Keep up to 4 distinct scales (separated by >= 25%) so `sqrt(1000+x^2)` never masks `|x-50|`!
+        collect_ast_threshold_scales(gold, false, 0, &mut max_threshold_scale, &mut raw_scales);
+        collect_ast_threshold_scales(pred, false, 0, &mut max_threshold_scale, &mut raw_scales);
+        // Unconditionally retain `max_threshold_scale`, then add up to 3 distinct smaller scales (descending).
+        raw_scales.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         let mut distinct_scales: Vec<f64> = Vec::new();
+        if max_threshold_scale >= 12.0 {
+            distinct_scales.push(max_threshold_scale);
+        }
         for sc in raw_scales {
-            if sc >= 12.0 && distinct_scales.last().is_none_or(|&prev| sc > prev * 1.25) {
+            if sc >= 12.0 && distinct_scales.iter().all(|&kept| (sc - kept).abs() > kept.min(sc) * 0.25) {
                 distinct_scales.push(sc);
                 if distinct_scales.len() >= 4 {
                     break;
@@ -1909,8 +1913,12 @@ fn probe_symbolic_equivalence(
                     valid_real += 1;
                 }
                 (Some(_), None) | (None, Some(_)) => {
-                    // One side is defined on this real point while the other is outside its domain
-                    // (e.g. `sqrt(x - 2)^2` vs `x - 2`, or `|x|+1` vs `sqrt(x)^2+1`) -> reject! (P0-02)
+                    // On extra large-scale probes (`|x| > 16`), skip floating-point overflow from
+                    // `exp`/`sinh`/`cosh` (e.g. `sqrt(1000+x^2) + sinh(x)/cosh(x)` vs `tanh(x)`),
+                    // while still treating real-domain mismatches as rejections!
+                    if s_idx >= base_samples && has_overflowable_exp_hyp {
+                        continue;
+                    }
                     domain_mismatch += 1;
                     if domain_mismatch >= 2 {
                         return false;
@@ -1980,7 +1988,9 @@ fn probe_symbolic_equivalence(
     valid_complex >= 4 && complex_mismatch == 0
 }
 
-fn contains_exp_or_hyperbolic(expr: &Expr, depth: usize) -> bool {
+/// True if `expr` contains an exponential or hyperbolic op that can overflow f64 at large `|x|`
+/// (excludes bounded `Tanh` so `max(300, x)` vs `max(300, tanh(x))` is never weakened!).
+fn contains_overflowable_exp_hyp(expr: &Expr, depth: usize) -> bool {
     if depth > 32 {
         return false;
     }
@@ -1991,71 +2001,75 @@ fn contains_exp_or_hyperbolic(expr: &Expr, depth: usize) -> bool {
                 FuncKind::Exp
                 | FuncKind::Sinh
                 | FuncKind::Cosh
-                | FuncKind::Tanh
                 | FuncKind::Coth
                 | FuncKind::Sech
                 | FuncKind::Csch,
             ..
         } => true,
-        Expr::Neg(a) | Expr::Percent(a) => contains_exp_or_hyperbolic(a, d),
-        Expr::Add(v) | Expr::Mul(v) => v.iter().any(|x| contains_exp_or_hyperbolic(x, d)),
+        Expr::Neg(a) | Expr::Percent(a) => contains_overflowable_exp_hyp(a, d),
+        Expr::Add(v) | Expr::Mul(v) => v.iter().any(|x| contains_overflowable_exp_hyp(x, d)),
         Expr::Div(a, b) | Expr::Pow(a, b) => {
-            contains_exp_or_hyperbolic(a, d) || contains_exp_or_hyperbolic(b, d)
+            contains_overflowable_exp_hyp(a, d) || contains_overflowable_exp_hyp(b, d)
         }
         Expr::Func { args, .. } | Expr::UndefinedFunc { args, .. } => {
-            args.iter().any(|x| contains_exp_or_hyperbolic(x, d))
+            args.iter().any(|x| contains_overflowable_exp_hyp(x, d))
         }
         Expr::Piecewise(branches) => branches.iter().any(|(v, c)| {
-            contains_exp_or_hyperbolic(v, d)
-                || c.as_ref().is_some_and(|x| contains_exp_or_hyperbolic(x, d))
+            contains_overflowable_exp_hyp(v, d)
+                || c.as_ref()
+                    .is_some_and(|x| contains_overflowable_exp_hyp(x, d))
         }),
         _ => false,
     }
 }
 
-/// Collect distinct threshold constants appearing inside discontinuous/branch ops
-/// (`Max`, `Min`, `Abs`, `Sqrt`, non-integer `Pow`, `Floor`, `Ceil`, `Mod`, `Sign`, `Piecewise`),
-/// bounded by `max_scale` so hyperbolic/exp identities never overflow on extra probes.
+/// Collect the unconditional maximum threshold scale AND distinct threshold constants inside
+/// discontinuous/branch ops (`Max`, `Min`, `Abs`, `Sqrt`, non-integer `Pow`, `Floor`, `Ceil`, `Mod`, `Sign`, `Piecewise`).
 fn collect_ast_threshold_scales(
     expr: &Expr,
     in_threshold: bool,
     depth: usize,
-    max_scale: f64,
+    max_found: &mut f64,
     out: &mut Vec<f64>,
 ) {
-    if depth > 32 || out.len() >= 32 {
+    if depth > 32 {
         return;
     }
     let d = depth + 1;
-    let push_c = |v: f64, out: &mut Vec<f64>| {
+    let record_c = |v: f64, max_found: &mut f64, out: &mut Vec<f64>| {
         let a = v.abs();
-        if a.is_finite() && a >= 12.0 && a <= max_scale {
-            out.push(a);
+        if a.is_finite() && a >= 12.0 && a <= 1e4 {
+            if a > *max_found {
+                *max_found = a;
+            }
+            if out.len() < 64 {
+                out.push(a);
+            }
         }
     };
     match expr {
         Expr::Int(n) if in_threshold => {
             if let Ok(v) = n.to_string().parse::<f64>() {
-                push_c(v, out);
+                record_c(v, max_found, out);
             }
         }
-        Expr::Float(f, _) if in_threshold => push_c(*f, out),
+        Expr::Float(f, _) if in_threshold => record_c(*f, max_found, out),
         Expr::Neg(a) | Expr::Percent(a) => {
-            collect_ast_threshold_scales(a, in_threshold, d, max_scale, out);
+            collect_ast_threshold_scales(a, in_threshold, d, max_found, out);
         }
         Expr::Add(v) | Expr::Mul(v) => {
             for x in v {
-                collect_ast_threshold_scales(x, in_threshold, d, max_scale, out);
+                collect_ast_threshold_scales(x, in_threshold, d, max_found, out);
             }
         }
         Expr::Div(a, b) => {
-            collect_ast_threshold_scales(a, in_threshold, d, max_scale, out);
-            collect_ast_threshold_scales(b, in_threshold, d, max_scale, out);
+            collect_ast_threshold_scales(a, in_threshold, d, max_found, out);
+            collect_ast_threshold_scales(b, in_threshold, d, max_found, out);
         }
         Expr::Pow(a, b) => {
             let non_int_exp = !matches!(b.as_ref(), Expr::Int(_));
-            collect_ast_threshold_scales(a, in_threshold || non_int_exp, d, max_scale, out);
-            collect_ast_threshold_scales(b, in_threshold, d, max_scale, out);
+            collect_ast_threshold_scales(a, in_threshold || non_int_exp, d, max_found, out);
+            collect_ast_threshold_scales(b, in_threshold, d, max_found, out);
         }
         Expr::Func {
             kind:
@@ -2070,24 +2084,24 @@ fn collect_ast_threshold_scales(
             args,
         } => {
             for x in args {
-                collect_ast_threshold_scales(x, true, d, max_scale, out);
+                collect_ast_threshold_scales(x, true, d, max_found, out);
             }
         }
         Expr::Piecewise(branches) => {
             for (v, c) in branches {
-                collect_ast_threshold_scales(v, in_threshold, d, max_scale, out);
+                collect_ast_threshold_scales(v, in_threshold, d, max_found, out);
                 if let Some(cond) = c {
-                    collect_ast_threshold_scales(cond, true, d, max_scale, out);
+                    collect_ast_threshold_scales(cond, true, d, max_found, out);
                 }
             }
         }
         Expr::Relation { lhs, rhs, .. } if in_threshold => {
-            collect_ast_threshold_scales(lhs, true, d, max_scale, out);
-            collect_ast_threshold_scales(rhs, true, d, max_scale, out);
+            collect_ast_threshold_scales(lhs, true, d, max_found, out);
+            collect_ast_threshold_scales(rhs, true, d, max_found, out);
         }
         Expr::And(v) if in_threshold => {
             for x in v {
-                collect_ast_threshold_scales(x, true, d, max_scale, out);
+                collect_ast_threshold_scales(x, true, d, max_found, out);
             }
         }
         _ => {}

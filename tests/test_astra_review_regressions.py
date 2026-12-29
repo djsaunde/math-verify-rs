@@ -629,6 +629,11 @@ def test_astra_round6_regressions():
     assert verify(L("0.03"), parse(r"$\boxed{\sum_{k=1}^{2}k}\%$")) is True
     assert verify(L("1, 0.02"), parse(r"$\boxed{1,2}\%$")) is False
 
+    # Round-10 diff regressions: max scale always retained & tanh never weakens threshold probes
+    assert V(r"\max(1000, x)", r"\max(1000, \max(x, 810 + x/5))") is False
+    assert V(r"\max(300, x)", r"\max(300, \tanh(x))") is False
+
+
 
 
 
